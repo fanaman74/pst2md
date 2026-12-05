@@ -1,0 +1,76 @@
+﻿pst2md — development bundle
+==========================
+
+This is the complete Rust + React source needed to keep building pst2md on
+another Windows x64 PC. The runtime library (`data\`), PyPI environment,
+node_modules, Cargo target folder, prebuilt release exe, and portable app zip
+are intentionally not included.
+
+Prerequisites
+-------------
+- Windows 10/11 x64
+- Rust stable, MSVC toolchain:
+    https://rustup.rs
+    rustup default stable-x86_64-pc-windows-msvc
+- Visual Studio 2022 Build Tools with:
+    "Desktop development with C++"
+    MSVC v143 and Windows 10/11 SDK
+- Node.js 20+ and pnpm (the lockfile is included):
+    corepack enable
+    corepack prepare pnpm@12.16.1 --activate
+- Microsoft Edge WebView2 Runtime (standard on Windows 11/current Windows 10)
+
+First build
+-----------
+    cd pst2md
+    pnpm --dir frontend install
+    pnpm --dir frontend build
+    cargo test
+    cargo build --release
+    .\build.ps1
+
+`build.ps1` does the frontend typecheck/build, the release build, and copies
+target\release\pst2md.exe to the project root. Use `.\build.ps1 -SkipFrontend`
+only when frontend/dist is already current.
+
+A prebuilt `frontend/dist` is included so `cargo check` and `cargo build` work
+immediately. After changing anything under frontend/src, run the frontend build
+again before rebuilding Rust; the production bundle is embedded into the exe by
+rust-embed.
+
+Run the app from source
+-----------------------
+    cargo run -- --data-dir .scratch\devdata --port 8787 --headless
+
+Omit `--headless` to open the native desktop window. The desktop shell is
+Tao/Wry + WebView2; no browser is launched. `--headless` is for development and
+API work.
+
+Tests
+-----
+    cargo test
+
+Optional real-PST end-to-end tests:
+    $env:PST2MD_TEST_PST = "D:\Archives\sample.pst"
+    cargo test -- --nocapture
+
+Layout
+------
+src\                 Rust app, desktop shell, API, database, importer
+src\schema.sql       SQLite/FTS5 schema
+frontend\src\        React 19 + TypeScript + Tailwind UI
+frontend\dist\       generated UI embedded into release builds
+tests\               integration probes
+assets\              window/file icons
+backend\             earlier Python implementation, reference only
+.cargo\config.toml   static MSVC CRT linking
+
+Important
+---------
+- Keep the `data\` folder out of source control. It is created beside the exe
+  at runtime and can be many GB.
+- The app uses the static MSVC CRT, so the built exe does not need a VC++
+  redistributable. WebView2 is still a system component.
+- If porting an existing library, copy its `data\` folder beside `pst2md.exe`.
+  The app repairs moved absolute attachment/export paths on first launch.
+- The source tree has no `.env` or secrets.

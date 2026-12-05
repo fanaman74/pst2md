@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Produce a self-contained Windows executable that does not depend on a
+# separately installed MSVC runtime. Everything else is linked in as well.
+rustflags = ["-C", "target-feature=+crt-static"]

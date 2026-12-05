@@ -1,0 +1,72 @@
+[package]
+name = "pst2md"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Single-executable local archive reader and search engine for Outlook PST/OST"
+license = "MIT OR Apache-2.0"
+build = "build.rs"
+
+[[bin]]
+name = "pst2md"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["json", "query", "macros"] }
+bytes = "1"
+calamine = { version = "0.39", features = ["dates"] }
+chardetng = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
+dotenvy = "0.15"
+encoding_rs = "0.8"
+futures-util = "0.3"
+hex = "0.4"
+htmd = "0.7"
+mail-markdown = "0.2"
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+mime_guess = "2"
+msg_parser = "0.3"
+outlook-pst = { package = "outlook-pst-ost", version = "1.3" }
+pdf-extract = "0.12"
+pst-markdown = "0.2"
+quick-xml = "0.38"
+regex = "1"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.37"
+wry = { version = "0.57", features = ["devtools"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = "symbols"
