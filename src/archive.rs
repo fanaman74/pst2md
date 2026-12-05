@@ -1,9 +1,8 @@
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use pst_markdown::{Entries, Pst};
-use serde_json::Value;
 
 use crate::pstraw::{RawAttachment, RawPst};
 
@@ -14,15 +13,6 @@ pub(crate) fn has_archive_signature(path: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ArchiveEntryInfo {
-    pub node_id: u32,
-    pub folder_id: u32,
-    pub folder: String,
-    pub subject: Option<String>,
-    pub size: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -63,10 +53,6 @@ impl PstArchive {
 
     pub fn format(&self) -> String {
         format!("{:?}", self.mail.format())
-    }
-
-    pub fn display_name(&self) -> Option<String> {
-        self.mail.display_name()
     }
 
     pub fn entries(&self) -> Entries<'_> {
@@ -162,16 +148,6 @@ impl PstArchive {
     }
 }
 
-pub fn entry_info(entry: &pst_markdown::Entry) -> ArchiveEntryInfo {
-    ArchiveEntryInfo {
-        node_id: entry.id,
-        folder_id: entry.folder_id,
-        folder: entry.folder.join("/"),
-        subject: entry.subject.clone(),
-        size: entry.size.map(i64::from),
-    }
-}
-
 fn format_mailbox(mailbox: &mail_markdown::Mailbox) -> String {
     let address = mailbox.address.trim();
     let name = mailbox.name.as_deref().unwrap_or("").trim();
@@ -195,22 +171,4 @@ fn is_smtp_address(value: &str) -> bool {
         && !value.starts_with('/')
         && !value.contains("/O=")
         && !value.contains("/CN=")
-}
-
-/// A compact map of the raw entry used by the worker; the original
-/// `pst_markdown::Entry` cannot be held across iterations.
-pub fn entry_value(info: &ArchiveEntryInfo) -> Value {
-    serde_json::json!({
-        "node_id": info.node_id,
-        "folder_id": info.folder_id,
-        "folder": info.folder,
-        "subject": info.subject,
-    })
-}
-
-/// Quick sanity check for tests and diagnostics.
-pub fn describe(path: &Path) -> Result<String> {
-    let archive = PstArchive::open(path).with_context(|| format!("open {}", path.display()))?;
-    let _ = archive;
-    Ok("ok".to_string())
 }

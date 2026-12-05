@@ -60,9 +60,8 @@ src\                 Rust app, desktop shell, API, database, importer
 src\schema.sql       SQLite/FTS5 schema
 frontend\src\        React 19 + TypeScript + Tailwind UI
 frontend\dist\       generated UI embedded into release builds
-tests\               integration probes
+tests\               integration probes and API/converter tests
 assets\              window/file icons
-backend\             earlier Python implementation, reference only
 .cargo\config.toml   static MSVC CRT linking
 
 Important

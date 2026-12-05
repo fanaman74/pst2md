@@ -151,7 +151,6 @@ impl Runner {
     }
 
     fn cancel(mut self) {
-        let _ = self.conn.execute("COMMIT", []);
         self.state.status = "cancelled".to_string();
         self.state.stage = "cancelled".to_string();
         self.state.eta_seconds = None;
@@ -318,10 +317,10 @@ fn process(mut runner: Runner) -> Result<()> {
 
     let mut found_resume = resume_cursor.is_none();
     let mut last_cursor: Option<(u32, u32)> = resume_cursor;
-    let mut batch_items = 0usize;
+    let mut pending_batch: Vec<PreparedItem> = Vec::with_capacity(runner.settings.batch_size.min(512));
+    let mut staged_text_bytes: usize = 0;
     let mut batch_started = Instant::now();
-
-    let mut in_transaction = false;
+    const MAX_BATCH_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
     for item in archive.entries() {
         if runner.cancel.load(Ordering::Relaxed) {
@@ -338,84 +337,331 @@ fn process(mut runner: Runner) -> Result<()> {
             }
             continue;
         }
-        if !in_transaction {
-            runner.conn.execute("BEGIN IMMEDIATE", [])?;
-            in_transaction = true;
-        }
-        let entry = match item {
-            Ok(entry) => entry,
+
+        // Prepare each item (PST read + Markdown + slow PDF/Office attachment
+        // conversions) completely outside any SQLite write transaction so UI
+        // actions like cancel/upload/delete never block on busy_timeout.
+        match item {
             Err(error) => {
-                let message = format!("Could not list one archive item: {error}");
-                db::log_error(
-                    &runner.conn,
-                    runner.import_id,
-                    None,
-                    runner.state.current_folder.as_deref(),
-                    "message",
-                    None,
-                    &message,
-                )?;
-                runner.state.processed_messages += 1;
-                runner.state.errors_skipped += 1;
-                batch_items += 1;
-                runner.emit(false);
-                if batch_items >= runner.settings.batch_size
-                    || batch_started.elapsed() >= Duration::from_secs(8)
-                {
-                    finish_batch(&mut runner, &mut last_cursor, &mut in_transaction)?;
-                    batch_items = 0;
-                    batch_started = Instant::now();
+                pending_batch.push(PreparedItem::ListingError {
+                    folder: runner.state.current_folder.clone(),
+                    message: format!("Could not list one archive item: {error}"),
+                });
+            }
+            Ok(entry) => {
+                let cursor = (entry.folder_id, entry.id);
+                let folder = entry.folder.join("/");
+                runner.state.current_folder = Some(folder.clone());
+                match archive.read_mail(&entry) {
+                    Err(error) => {
+                        pending_batch.push(PreparedItem::ReadError {
+                            cursor,
+                            folder,
+                            message: format!("Could not read message: {error:#}"),
+                        });
+                    }
+                    Ok(mail) => {
+                        let body_markdown = email_body_to_markdown(
+                            mail.body_html.as_deref(),
+                            mail.body_text.as_deref(),
+                            runner.settings.max_body_bytes,
+                        );
+                        let (message_id, synthetic) = ensure_message_id(&mail, &body_markdown);
+                        let already_exists: bool = runner
+                            .conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM emails WHERE message_id = ?1)",
+                                params![message_id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(false);
+                        if already_exists {
+                            pending_batch.push(PreparedItem::Duplicate { cursor, message_id });
+                        } else {
+                            let prepared = prepare_new_message(
+                                &runner.settings,
+                                mail,
+                                body_markdown,
+                                message_id,
+                                synthetic,
+                            );
+                            staged_text_bytes = staged_text_bytes
+                                .saturating_add(prepared.body_markdown.len())
+                                .saturating_add(
+                                    prepared
+                                        .attachments
+                                        .iter()
+                                        .map(|a| a.markdown_text.as_deref().map_or(0, str::len))
+                                        .sum::<usize>(),
+                                );
+                            pending_batch.push(PreparedItem::New {
+                                cursor,
+                                message: Box::new(prepared),
+                            });
+                        }
+                    }
                 }
-                continue;
+            }
+        }
+
+        if pending_batch.len() >= runner.settings.batch_size
+            || batch_started.elapsed() >= Duration::from_secs(8)
+            || staged_text_bytes >= MAX_BATCH_TEXT_BYTES
+        {
+            commit_batch(&mut runner, &mut pending_batch, &mut last_cursor, processed_at_start)?;
+            staged_text_bytes = 0;
+            batch_started = Instant::now();
+        }
+    }
+
+    if runner.cancel.load(Ordering::Relaxed) {
+        if !pending_batch.is_empty() {
+            commit_batch(&mut runner, &mut pending_batch, &mut last_cursor, processed_at_start)?;
+        }
+        runner.cancel();
+        return Ok(());
+    }
+
+    if !found_resume {
+        cleanup_pending_batch(&mut pending_batch);
+        runner.fail(
+            "The archive no longer contains the saved resume point; it may have changed. Start a new import.",
+        );
+        return Ok(());
+    }
+
+    if !pending_batch.is_empty() {
+        commit_batch(&mut runner, &mut pending_batch, &mut last_cursor, processed_at_start)?;
+    }
+
+    runner.complete()?;
+    Ok(())
+}
+
+enum PreparedItem {
+    ListingError {
+        folder: Option<String>,
+        message: String,
+    },
+    ReadError {
+        cursor: (u32, u32),
+        folder: String,
+        message: String,
+    },
+    Duplicate {
+        cursor: (u32, u32),
+        message_id: String,
+    },
+    New {
+        cursor: (u32, u32),
+        message: Box<PreparedMessage>,
+    },
+}
+
+struct PreparedAttachment {
+    display_name: String,
+    raw_file_name: String,
+    markdown_file_name: Option<String>,
+    content_type: String,
+    size_bytes: i64,
+    sha256: String,
+    markdown_text: Option<String>,
+    conversion_status: &'static str,
+    conversion_error: Option<String>,
+    is_inline: bool,
+}
+
+struct PreparedError {
+    scope: &'static str,
+    filename: Option<String>,
+    message: String,
+}
+
+struct PreparedMessage {
+    mail: ArchiveMail,
+    body_markdown: String,
+    message_id: String,
+    synthetic: bool,
+    staging_dir: Option<PathBuf>,
+    attachments: Vec<PreparedAttachment>,
+    errors: Vec<PreparedError>,
+}
+
+fn cleanup_pending_batch(batch: &mut Vec<PreparedItem>) {
+    for item in batch.drain(..) {
+        if let PreparedItem::New { message, .. } = item {
+            if let Some(dir) = message.staging_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+fn prepare_new_message(
+    settings: &Settings,
+    mail: ArchiveMail,
+    body_markdown: String,
+    message_id: String,
+    synthetic: bool,
+) -> PreparedMessage {
+    let mut errors: Vec<PreparedError> = mail
+        .warnings
+        .iter()
+        .map(|warning| PreparedError {
+            scope: "message",
+            filename: None,
+            message: warning.clone(),
+        })
+        .collect();
+    let mut attachments: Vec<PreparedAttachment> = Vec::new();
+    let mut staging_dir: Option<PathBuf> = None;
+
+    for (index, attachment) in mail.attachments.iter().enumerate() {
+        let display_name = sanitize_filename(&attachment.filename, "attachment.bin", 180);
+        if attachment.data.len() as u64 > settings.max_attachment_bytes {
+            errors.push(PreparedError {
+                scope: "attachment",
+                filename: Some(display_name.clone()),
+                message: format!(
+                    "Attachment {display_name} exceeds the configured size limit and was skipped."
+                ),
+            });
+            continue;
+        }
+        let dir = match &staging_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                let candidate = settings
+                    .attachments_dir()
+                    .join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+                if let Err(error) = std::fs::create_dir_all(&candidate) {
+                    errors.push(PreparedError {
+                        scope: "attachment",
+                        filename: Some(display_name),
+                        message: format!("Could not create attachment staging directory: {error:#}"),
+                    });
+                    continue;
+                }
+                staging_dir = Some(candidate.clone());
+                candidate
             }
         };
-
-        let cursor = (entry.folder_id, entry.id);
-        last_cursor = Some(cursor);
-        runner.state.current_folder = Some(entry.folder.join("/"));
-        let folder = entry.folder.join("/");
-
-        let mail = match archive.read_mail(&entry) {
-            Ok(mail) => Some(mail),
-            Err(error) => {
-                let message = format!("Could not read message: {error:#}");
-                db::log_error(
-                    &runner.conn,
-                    runner.import_id,
-                    None,
-                    Some(&folder),
-                    "message",
-                    None,
-                    &message,
-                )?;
-                runner.state.errors_skipped += 1;
-                None
-            }
-        };
-
-        if let Some(mail) = mail {
-            let before_processed = runner.state.processed_messages;
-            let before_created = runner.state.emails_created;
-            let before_duplicates = runner.state.duplicates_skipped;
-            let before_extracted = runner.state.attachments_extracted;
-            let before_converted = runner.state.attachments_converted;
-            let before_errors = runner.state.errors_skipped;
-
-            runner.conn.execute("SAVEPOINT message_attempt", [])?;
-            let outcome = persist_email(&runner.conn, &runner.settings, runner.import_id, &mail);
-            match outcome {
-                Ok(counts) => {
-                    let _ = runner.conn.execute("RELEASE message_attempt", []);
-                    runner.state.emails_created += counts.created;
-                    runner.state.duplicates_skipped += counts.duplicates;
-                    runner.state.attachments_extracted += counts.extracted;
-                    runner.state.attachments_converted += counts.converted;
-                    runner.state.errors_skipped += counts.errors;
+        let raw_file_name = format!("{:02}-{}", index + 1, display_name);
+        let raw_path = dir.join(&raw_file_name);
+        if let Err(error) = write_bytes_atomic(&raw_path, &attachment.data) {
+            errors.push(PreparedError {
+                scope: "attachment",
+                filename: Some(display_name),
+                message: format!("Could not save attachment: {error:#}"),
+            });
+            continue;
+        }
+        let content_type = infer_content_type(&display_name, attachment.content_type.as_deref());
+        let conversion = catch_unwind(AssertUnwindSafe(|| {
+            markdown::convert_attachment(&raw_path, &display_name, Some(&content_type), settings)
+        }))
+        .unwrap_or_else(|_| markdown::ConversionResult {
+            status: "failed",
+            markdown: String::new(),
+            error: Some("Attachment conversion panicked.".to_string()),
+        });
+        let stem = raw_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&display_name);
+        let mut markdown_file_name = None;
+        if conversion.status == "converted" {
+            let md_path = attachment_markdown_path(&raw_path, &sanitize_filename(stem, "attachment", 120));
+            match write_markdown_atomic(&md_path, &conversion.markdown) {
+                Ok(()) => {
+                    markdown_file_name = md_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(ToString::to_string);
                 }
                 Err(error) => {
-                    let _ = runner.conn.execute("ROLLBACK TO message_attempt", []);
-                    let _ = runner.conn.execute("RELEASE message_attempt", []);
-                    let message = format!("Could not import message: {error:#}");
+                    errors.push(PreparedError {
+                        scope: "attachment",
+                        filename: Some(display_name.clone()),
+                        message: format!("Converted text could not be written: {error:#}"),
+                    });
+                }
+            }
+        } else if conversion.status == "failed" {
+            errors.push(PreparedError {
+                scope: "attachment",
+                filename: Some(display_name.clone()),
+                message: conversion
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Attachment conversion failed.".to_string()),
+            });
+        }
+        let sha256 = {
+            let mut hasher = Sha256::new();
+            hasher.update(&attachment.data);
+            hex::encode(hasher.finalize())
+        };
+        attachments.push(PreparedAttachment {
+            display_name,
+            raw_file_name,
+            markdown_file_name,
+            content_type,
+            size_bytes: attachment.data.len() as i64,
+            sha256,
+            markdown_text: (conversion.status == "converted").then_some(conversion.markdown),
+            conversion_status: conversion.status,
+            conversion_error: conversion.error,
+            is_inline: attachment.is_inline,
+        });
+    }
+
+    if attachments.is_empty() {
+        if let Some(dir) = staging_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    PreparedMessage {
+        mail,
+        body_markdown,
+        message_id,
+        synthetic,
+        staging_dir,
+        attachments,
+        errors,
+    }
+}
+
+fn commit_batch(
+    runner: &mut Runner,
+    pending_batch: &mut Vec<PreparedItem>,
+    last_cursor: &mut Option<(u32, u32)>,
+    processed_at_start: i64,
+) -> Result<()> {
+    if pending_batch.is_empty() {
+        return Ok(());
+    }
+    runner.conn.execute("BEGIN IMMEDIATE", [])?;
+    let batch_result = (|| -> Result<()> {
+        for item in pending_batch.drain(..) {
+            match item {
+                PreparedItem::ListingError { folder, message } => {
+                    db::log_error(
+                        &runner.conn,
+                        runner.import_id,
+                        None,
+                        folder.as_deref(),
+                        "message",
+                        None,
+                        &message,
+                    )?;
+                    runner.state.processed_messages += 1;
+                    runner.state.errors_skipped += 1;
+                }
+                PreparedItem::ReadError { cursor, folder, message } => {
+                    *last_cursor = Some(cursor);
+                    runner.state.current_folder = Some(folder.clone());
                     db::log_error(
                         &runner.conn,
                         runner.import_id,
@@ -425,75 +671,109 @@ fn process(mut runner: Runner) -> Result<()> {
                         None,
                         &message,
                     )?;
-                    runner.state.emails_created = before_created;
-                    runner.state.duplicates_skipped = before_duplicates;
-                    runner.state.attachments_extracted = before_extracted;
-                    runner.state.attachments_converted = before_converted;
-                    runner.state.errors_skipped = before_errors + 1;
-                    runner.state.processed_messages = before_processed;
-                    let _ = message;
+                    runner.state.processed_messages += 1;
+                    runner.state.errors_skipped += 1;
+                }
+                PreparedItem::Duplicate { cursor, message_id } => {
+                    *last_cursor = Some(cursor);
+                    runner.conn.execute(
+                        "INSERT INTO email_archives (import_id, email_id)
+                         SELECT ?1, id FROM emails WHERE message_id = ?2
+                         ON CONFLICT(import_id, email_id) DO NOTHING",
+                        params![runner.import_id, message_id],
+                    )?;
+                    runner.state.duplicates_skipped += 1;
+                    runner.state.processed_messages += 1;
+                }
+                PreparedItem::New { cursor, message } => {
+                    *last_cursor = Some(cursor);
+                    let folder = message.mail.folder.clone();
+                    runner.state.current_folder = Some(folder.clone());
+                    let before_created = runner.state.emails_created;
+                    let before_duplicates = runner.state.duplicates_skipped;
+                    let before_extracted = runner.state.attachments_extracted;
+                    let before_converted = runner.state.attachments_converted;
+                    let before_errors = runner.state.errors_skipped;
+
+                    runner.conn.execute("SAVEPOINT message_attempt", [])?;
+                    let outcome =
+                        commit_prepared_message(&runner.conn, &runner.settings, runner.import_id, *message);
+                    match outcome {
+                        Ok(counts) => {
+                            let _ = runner.conn.execute("RELEASE message_attempt", []);
+                            runner.state.emails_created += counts.created;
+                            runner.state.duplicates_skipped += counts.duplicates;
+                            runner.state.attachments_extracted += counts.extracted;
+                            runner.state.attachments_converted += counts.converted;
+                            runner.state.errors_skipped += counts.errors;
+                        }
+                        Err(error) => {
+                            let _ = runner.conn.execute("ROLLBACK TO message_attempt", []);
+                            let _ = runner.conn.execute("RELEASE message_attempt", []);
+                            let msg = format!("Could not import message: {error:#}");
+                            db::log_error(
+                                &runner.conn,
+                                runner.import_id,
+                                None,
+                                Some(&folder),
+                                "message",
+                                None,
+                                &msg,
+                            )?;
+                            runner.state.emails_created = before_created;
+                            runner.state.duplicates_skipped = before_duplicates;
+                            runner.state.attachments_extracted = before_extracted;
+                            runner.state.attachments_converted = before_converted;
+                            runner.state.errors_skipped = before_errors + 1;
+                        }
+                    }
+                    runner.state.processed_messages += 1;
                 }
             }
+            runner.state.eta_seconds = runner.calculate_eta(processed_at_start);
         }
 
-        runner.state.processed_messages += 1;
-        runner.state.eta_seconds = runner.calculate_eta(processed_at_start);
-        runner.emit(false);
-        batch_items += 1;
-
-        if batch_items >= runner.settings.batch_size
-            || batch_started.elapsed() >= Duration::from_secs(8)
-        {
-            finish_batch(&mut runner, &mut last_cursor, &mut in_transaction)?;
-            batch_items = 0;
-            batch_started = Instant::now();
+        runner.state.updated_at = now_iso();
+        runner.save_progress()?;
+        if let Some((folder, entry)) = *last_cursor {
+            db::set_checkpoint(
+                &runner.conn,
+                runner.import_id,
+                folder,
+                entry,
+                runner.state.processed_messages,
+            )?;
         }
-    }
+        runner.conn.execute("COMMIT", [])?;
+        Ok(())
+    })();
 
-    if runner.cancel.load(Ordering::Relaxed) {
-        if in_transaction {
-            finish_batch(&mut runner, &mut last_cursor, &mut in_transaction)?;
-        }
-        runner.cancel();
-        return Ok(());
-    }
-
-    if !found_resume {
+    if let Err(error) = batch_result {
         let _ = runner.conn.execute("ROLLBACK", []);
-        runner.fail(
-            "The archive no longer contains the saved resume point; it may have changed. Start a new import.",
-        );
-        return Ok(());
+        cleanup_pending_batch(pending_batch);
+        return Err(error);
     }
 
-    if in_transaction {
-        finish_batch(&mut runner, &mut last_cursor, &mut in_transaction)?;
-    }
-
-    runner.complete()?;
+    runner.last_committed = runner.state.clone();
+    runner.emit(true);
     Ok(())
 }
 
-fn finish_batch(
-    runner: &mut Runner,
-    last_cursor: &mut Option<(u32, u32)>,
-    in_transaction: &mut bool,
-) -> Result<()> {
-    runner.state.updated_at = now_iso();
-    runner.save_progress()?;
-    if let Some((folder, entry)) = *last_cursor {
-        db::set_checkpoint(
-            &runner.conn,
-            runner.import_id,
-            folder,
-            entry,
-            runner.state.processed_messages,
-        )?;
+fn move_staging_dir(staging: &PathBuf, target: &PathBuf) -> Result<()> {
+    if target.exists() {
+        let _ = std::fs::remove_dir_all(target);
     }
-    runner.conn.execute("COMMIT", [])?;
-    *in_transaction = false;
-    runner.last_committed = runner.state.clone();
-    runner.emit(true);
+    if std::fs::rename(staging, target).is_ok() {
+        return Ok(());
+    }
+    // Fallback if Windows antivirus temporarily holds a directory handle.
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        let dest = target.join(entry.file_name());
+        std::fs::copy(entry.path(), &dest)?;
+    }
+    let _ = std::fs::remove_dir_all(staging);
     Ok(())
 }
 
@@ -540,19 +820,62 @@ fn ensure_message_id(mail: &ArchiveMail, body_markdown: &str) -> (String, bool) 
     (format!("<{}@local.pst2md>", hex::encode(hasher.finalize())), true)
 }
 
+#[cfg(test)]
 fn persist_email(
     conn: &Connection,
     settings: &Settings,
     import_id: i64,
     mail: &ArchiveMail,
 ) -> Result<PersistCounts> {
-    let mut counts = PersistCounts::default();
     let body_markdown = email_body_to_markdown(
         mail.body_html.as_deref(),
         mail.body_text.as_deref(),
         settings.max_body_bytes,
     );
     let (message_id, synthetic) = ensure_message_id(mail, &body_markdown);
+    let prepared = prepare_new_message(
+        settings,
+        ArchiveMail {
+            node_id: mail.node_id,
+            folder_id: mail.folder_id,
+            folder: mail.folder.clone(),
+            subject: mail.subject.clone(),
+            sender_name: mail.sender_name.clone(),
+            sender_address: mail.sender_address.clone(),
+            recipients_to: mail.recipients_to.clone(),
+            recipients_cc: mail.recipients_cc.clone(),
+            date_utc: mail.date_utc.clone(),
+            message_id: mail.message_id.clone(),
+            body_html: mail.body_html.clone(),
+            body_text: mail.body_text.clone(),
+            attachments: mail.attachments.clone(),
+            raw_size: mail.raw_size,
+            warnings: mail.warnings.clone(),
+        },
+        body_markdown,
+        message_id,
+        synthetic,
+    );
+    commit_prepared_message(conn, settings, import_id, prepared)
+}
+
+fn commit_prepared_message(
+    conn: &Connection,
+    settings: &Settings,
+    import_id: i64,
+    prepared: PreparedMessage,
+) -> Result<PersistCounts> {
+    let mut counts = PersistCounts::default();
+    let PreparedMessage {
+        mail,
+        body_markdown,
+        message_id,
+        synthetic,
+        mut staging_dir,
+        attachments,
+        errors,
+    } = prepared;
+
     let recipients_to = serde_json::to_string(&mail.recipients_to)?;
     let recipients_cc = serde_json::to_string(&mail.recipients_cc)?;
     let now = now_iso();
@@ -579,6 +902,9 @@ fn persist_email(
         ],
     )?;
     if inserted == 0 {
+        if let Some(dir) = staging_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         conn.execute(
             "INSERT INTO email_archives (import_id, email_id)
              SELECT ?1, id FROM emails WHERE message_id = ?2
@@ -591,218 +917,151 @@ fn persist_email(
     let email_id = conn.last_insert_rowid();
     counts.created = 1;
 
-    let recipients_all = [mail.recipients_to.join(" "), mail.recipients_cc.join(" ")].join(" ");
-    conn.execute(
-        "INSERT INTO emails_fts (email_id, subject, sender, recipients, folder, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            email_id,
-            mail.subject,
-            format!("{} {}", mail.sender_name, mail.sender_address),
-            recipients_all,
-            mail.folder,
-            body_markdown
-        ],
-    )?;
-
-    for warning in &mail.warnings {
-        db::log_error(
-            conn,
-            import_id,
-            Some(&message_id),
-            Some(&mail.folder),
-            "message",
-            None,
-            warning,
+    let final_att_dir = settings.attachments_dir().join(email_id.to_string());
+    let result = (|| -> Result<PersistCounts> {
+        let recipients_all = [mail.recipients_to.join(" "), mail.recipients_cc.join(" ")].join(" ");
+        conn.execute(
+            "INSERT INTO emails_fts (email_id, subject, sender, recipients, folder, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                email_id,
+                mail.subject,
+                format!("{} {}", mail.sender_name, mail.sender_address),
+                recipients_all,
+                mail.folder,
+                body_markdown
+            ],
         )?;
-        counts.errors += 1;
-    }
 
-    let mut export_attachments: Vec<ExportAttachment> = Vec::new();
-    for (index, attachment) in mail.attachments.iter().enumerate() {
-        let display_name = sanitize_filename(&attachment.filename, "attachment.bin", 180);
-        if attachment.data.len() as u64 > settings.max_attachment_bytes {
-            let error = format!(
-                "Attachment {display_name} exceeds the configured size limit and was skipped."
-            );
+        for err in &errors {
             db::log_error(
                 conn,
                 import_id,
                 Some(&message_id),
                 Some(&mail.folder),
-                "attachment",
-                Some(&display_name),
-                &error,
+                err.scope,
+                err.filename.as_deref(),
+                &err.message,
             )?;
             counts.errors += 1;
-            continue;
         }
-        let dir = settings.attachments_dir().join(email_id.to_string());
-        std::fs::create_dir_all(&dir)?;
-        let raw_path = dir.join(format!("{:02}-{}", index + 1, display_name));
-        if let Err(error) = write_bytes_atomic(&raw_path, &attachment.data) {
-            db::log_error(
-                conn,
-                import_id,
-                Some(&message_id),
-                Some(&mail.folder),
-                "attachment",
-                Some(&display_name),
-                &format!("Could not save attachment: {error:#}"),
+
+        if let Some(dir) = staging_dir.take() {
+            move_staging_dir(&dir, &final_att_dir)?;
+        }
+
+        let mut export_attachments: Vec<ExportAttachment> = Vec::new();
+        for attachment in attachments {
+            let raw_path = final_att_dir.join(&attachment.raw_file_name);
+            let markdown_path = attachment
+                .markdown_file_name
+                .as_ref()
+                .map(|name| final_att_dir.join(name));
+            conn.execute(
+                "INSERT INTO attachments
+                    (email_id, filename, content_type, size_bytes, sha256, raw_path, markdown_path,
+                     markdown_text, conversion_status, conversion_error, is_inline, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    email_id,
+                    attachment.display_name,
+                    attachment.content_type,
+                    attachment.size_bytes,
+                    attachment.sha256,
+                    raw_path.to_string_lossy(),
+                    markdown_path.as_ref().map(|path| path.to_string_lossy().to_string()),
+                    attachment.markdown_text,
+                    attachment.conversion_status,
+                    attachment.conversion_error,
+                    attachment.is_inline as i64,
+                    now_iso()
+                ],
             )?;
-            counts.errors += 1;
-            continue;
+            let attachment_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO attachments_fts (attachment_id, email_id, filename, content)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    attachment_id,
+                    email_id,
+                    attachment.display_name,
+                    attachment.markdown_text.as_deref().unwrap_or("")
+                ],
+            )?;
+            counts.extracted += 1;
+            if attachment.conversion_status == "converted" {
+                counts.converted += 1;
+            }
+            export_attachments.push(ExportAttachment {
+                filename: attachment.display_name,
+                content_type: Some(attachment.content_type),
+                size_bytes: attachment.size_bytes,
+                raw_path: Some(raw_path),
+                markdown_path,
+                conversion_status: attachment.conversion_status.to_string(),
+            });
         }
-        let content_type =
-            infer_content_type(&display_name, attachment.content_type.as_deref());
-        let conversion = catch_unwind(AssertUnwindSafe(|| {
-            markdown::convert_attachment(&raw_path, &display_name, Some(&content_type), settings)
-        }))
-        .unwrap_or_else(|_| markdown::ConversionResult {
-            status: "failed",
-            markdown: String::new(),
-            error: Some("Attachment conversion panicked.".to_string()),
-        });
-        let stem = raw_path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(&display_name);
-        let markdown_path = (conversion.status == "converted").then(|| {
-            attachment_markdown_path(&raw_path, &sanitize_filename(stem, "attachment", 120))
-        });
-        if let Some(path) = &markdown_path {
-            if let Err(error) = write_markdown_atomic(path, &conversion.markdown) {
-                let message = format!("Converted text could not be written: {error:#}");
+
+        let export_email = ExportEmail {
+            message_id: message_id.clone(),
+            subject: mail.subject.clone(),
+            sender_name: mail.sender_name.clone(),
+            sender_address: mail.sender_address.clone(),
+            recipients_to: mail.recipients_to.clone(),
+            recipients_cc: mail.recipients_cc.clone(),
+            date_utc: mail.date_utc.clone(),
+            folder: mail.folder.clone(),
+            body_markdown: body_markdown.clone(),
+        };
+        let markdown_path = markdown_export_path(
+            &settings.exports_dir(),
+            &mail.folder,
+            mail.date_utc.as_deref(),
+            &mail.subject,
+            email_id,
+        );
+        match build_export_markdown(&export_email, &export_attachments, &markdown_path)
+            .and_then(|text| write_markdown_atomic(&markdown_path, &text).map(|_| text))
+        {
+            Ok(_) => {
+                conn.execute(
+                    "UPDATE emails SET markdown_path=?1 WHERE id=?2",
+                    params![markdown_path.to_string_lossy(), email_id],
+                )?;
+            }
+            Err(error) => {
                 db::log_error(
                     conn,
                     import_id,
                     Some(&message_id),
                     Some(&mail.folder),
-                    "attachment",
-                    Some(&display_name),
-                    &message,
+                    "message",
+                    None,
+                    &format!("Markdown export failed: {error:#}"),
                 )?;
                 counts.errors += 1;
             }
         }
-        let sha256 = {
-            let mut hasher = Sha256::new();
-            hasher.update(&attachment.data);
-            hex::encode(hasher.finalize())
-        };
         conn.execute(
-            "INSERT INTO attachments
-                (email_id, filename, content_type, size_bytes, sha256, raw_path, markdown_path,
-                 markdown_text, conversion_status, conversion_error, is_inline, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "UPDATE emails SET has_attachments=?1, attachment_count=?2 WHERE id=?3",
             params![
-                email_id,
-                display_name,
-                content_type,
-                attachment.data.len() as i64,
-                sha256,
-                raw_path.to_string_lossy(),
-                markdown_path.as_ref().map(|path| path.to_string_lossy().to_string()),
-                (conversion.status == "converted").then_some(conversion.markdown.clone()),
-                conversion.status,
-                conversion.error,
-                attachment.is_inline as i64,
-                now_iso()
+                (!export_attachments.is_empty()) as i64,
+                export_attachments.len() as i64,
+                email_id
             ],
         )?;
-        let attachment_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO attachments_fts (attachment_id, email_id, filename, content)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                attachment_id,
-                email_id,
-                display_name,
-                (conversion.status == "converted").then_some(conversion.markdown).unwrap_or_default()
-            ],
-        )?;
-        counts.extracted += 1;
-        if conversion.status == "converted" {
-            counts.converted += 1;
-        } else if conversion.status == "failed" {
-            let error = conversion
-                .error
-                .clone()
-                .unwrap_or_else(|| "Attachment conversion failed.".to_string());
-            db::log_error(
-                conn,
-                import_id,
-                Some(&message_id),
-                Some(&mail.folder),
-                "attachment",
-                Some(&display_name),
-                &error,
-            )?;
-            counts.errors += 1;
-        }
-        export_attachments.push(ExportAttachment {
-            filename: display_name,
-            content_type: Some(content_type),
-            size_bytes: attachment.data.len() as i64,
-            raw_path: Some(raw_path),
-            markdown_path: if conversion.status == "converted" {
-                markdown_path
-            } else {
-                None
-            },
-            conversion_status: conversion.status.to_string(),
-        });
-    }
+        Ok(counts)
+    })();
 
-    let export_email = ExportEmail {
-        message_id: message_id.clone(),
-        subject: mail.subject.clone(),
-        sender_name: mail.sender_name.clone(),
-        sender_address: mail.sender_address.clone(),
-        recipients_to: mail.recipients_to.clone(),
-        recipients_cc: mail.recipients_cc.clone(),
-        date_utc: mail.date_utc.clone(),
-        folder: mail.folder.clone(),
-        body_markdown: body_markdown.clone(),
-    };
-    let markdown_path = markdown_export_path(
-        &settings.exports_dir(),
-        &mail.folder,
-        mail.date_utc.as_deref(),
-        &mail.subject,
-        email_id,
-    );
-    match build_export_markdown(&export_email, &export_attachments, &markdown_path)
-        .and_then(|text| write_markdown_atomic(&markdown_path, &text).map(|_| text))
-    {
-        Ok(_) => {
-            conn.execute(
-                "UPDATE emails SET markdown_path=?1 WHERE id=?2",
-                params![markdown_path.to_string_lossy(), email_id],
-            )?;
+    if result.is_err() {
+        if let Some(dir) = staging_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
-        Err(error) => {
-            db::log_error(
-                conn,
-                import_id,
-                Some(&message_id),
-                Some(&mail.folder),
-                "message",
-                None,
-                &format!("Markdown export failed: {error:#}"),
-            )?;
-            counts.errors += 1;
+        if final_att_dir.exists() {
+            let _ = std::fs::remove_dir_all(&final_att_dir);
         }
     }
-    conn.execute(
-        "UPDATE emails SET has_attachments=?1, attachment_count=?2 WHERE id=?3",
-        params![
-            (!export_attachments.is_empty()) as i64,
-            export_attachments.len() as i64,
-            email_id
-        ],
-    )?;
-    Ok(counts)
+    result
 }
 
 #[cfg(test)]

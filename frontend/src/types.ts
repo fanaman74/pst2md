@@ -77,10 +77,8 @@ export interface ArchiveStats {
 }
 
 export interface Capabilities {
-  pypff: { available: boolean; version: string | null; package: string };
-  readpst: { available: boolean; path: string | null; version: string | null };
-  selected: "pypff" | "readpst" | "embedded" | null;
-  requested: string;
+  engine?: string;
+  selected: "embedded" | string | null;
   reason: string | null;
   pst_ingest_available: boolean;
 }
@@ -202,6 +200,7 @@ export interface StartupReport {
   storage: {
     ok: boolean;
     data_dir: string;
+    storage_dir?: string;
     writable: boolean;
   };
   checks: StartupCheck[];
@@ -229,9 +228,15 @@ export interface Attachment {
   markdown_url: string;
 }
 
+export interface EmailArchiveRef {
+  id: number;
+  source_name: string;
+}
+
 export interface EmailDetail extends Omit<SearchResult, "snippet" | "matches" | "mode" | "search_score"> {
   body_markdown: string;
   attachments: Attachment[];
+  archives?: EmailArchiveRef[];
   markdown_download_url: string;
 }
 
@@ -279,11 +284,14 @@ export interface SearchFilters {
   attachments: "any" | "with" | "without";
 }
 
-export type SearchFieldValue = "any" | "with" | "without";
-
 export interface DatabaseLocation {
   path: string;
   pinned: boolean;
   pending_path: string | null;
   last_error: string | null;
+  storage_path: string;
+  storage_custom: boolean;
+  storage_pinned: boolean;
+  pending_storage_path: string | null;
+  storage_last_error: string | null;
 }

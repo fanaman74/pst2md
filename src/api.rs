@@ -34,6 +34,7 @@ use crate::utils::{path_within, sanitize_filename};
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
+    pub pool: db::ReadPool,
     pub broker: EventBroker,
     pub jobs: Arc<JobManager>,
     pub uploads: UploadService,
@@ -154,7 +155,7 @@ pub fn router(state: AppState) -> Router {
         .route("/archives", get(list_archives))
         .route("/imports", get(list_imports))
         .route("/imports/local", post(create_local_import))
-        .route("/imports/{import_id}", get(import_detail))
+        .route("/imports/{import_id}", get(import_detail).delete(delete_import))
         .route("/imports/{import_id}/retry", post(retry_import))
         .route("/imports/{import_id}/cancel", post(cancel_import))
         .route("/uploads/init", post(init_upload))
@@ -178,6 +179,12 @@ pub fn router(state: AppState) -> Router {
             "/database/move",
             post(request_database_move).delete(cancel_database_move),
         )
+        .route(
+            "/storage/move",
+            post(request_storage_move).delete(cancel_storage_move),
+        )
+        .route("/dialogs/pick-archive", post(pick_archive_dialog))
+        .route("/dialogs/pick-folder", post(pick_folder_dialog))
         .fallback(api_not_found)
         .with_state(state);
 
@@ -216,9 +223,9 @@ async fn api_not_found() -> impl IntoResponse {
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let database_ok = tokio::task::spawn_blocking(move || -> bool {
-        db::open_db(&path)
+        pool.get()
             .ok()
             .and_then(|conn| conn.query_row("SELECT 1", [], |_| Ok(())).ok())
             .is_some()
@@ -291,10 +298,94 @@ async fn cancel_database_move(State(state): State<AppState>) -> Result<Json<Valu
     Ok(Json(payload))
 }
 
+async fn request_storage_move(
+    State(state): State<AppState>,
+    Json(body): Json<DatabaseMoveBody>,
+) -> Result<Json<Value>, ApiError> {
+    let settings = state.settings.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        relocate::request_storage_move(&settings, &body.folder)
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+        Ok(relocate::status(&settings)?)
+    })
+    .await??;
+    Ok(Json(payload))
+}
+
+async fn cancel_storage_move(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let settings = state.settings.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, anyhow::Error> {
+        relocate::cancel_storage_move(&settings)?;
+        relocate::status(&settings)
+    })
+    .await??;
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PickFolderBody {
+    title: Option<String>,
+}
+
+async fn pick_archive_dialog(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if state.settings.headless {
+        return Err(ApiError::message(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native file picker is only available in the desktop window.",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let selected = tokio::task::spawn_blocking(crate::desktop::pick_archive_file)
+            .await??
+            .map(|path| path.to_string_lossy().into_owned());
+        Ok(Json(json!({ "path": selected })))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ApiError::message(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native file picker is only available on Windows.",
+        ))
+    }
+}
+
+async fn pick_folder_dialog(
+    State(state): State<AppState>,
+    body: Option<Json<PickFolderBody>>,
+) -> Result<Json<Value>, ApiError> {
+    if state.settings.headless {
+        return Err(ApiError::message(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native folder picker is only available in the desktop window.",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let title = body
+            .and_then(|Json(b)| b.title)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Choose a folder".to_string());
+        let selected = tokio::task::spawn_blocking(move || crate::desktop::pick_folder(&title))
+            .await??
+            .map(|path| path.to_string_lossy().into_owned());
+        Ok(Json(json!({ "path": selected })))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = body;
+        Err(ApiError::message(
+            StatusCode::NOT_IMPLEMENTED,
+            "Native folder picker is only available on Windows.",
+        ))
+    }
+}
+
 async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let settings = state.settings.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Value, SearchError> {
-        let conn = db::open_db(&settings.db_path)?;
+        let conn = pool.get()?;
         search::overview(&conn, &settings)
     })
     .await??;
@@ -302,9 +393,9 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 }
 
 async fn list_archives(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Value, SearchError> {
-        let conn = db::open_db(&path)?;
+        let conn = pool.get()?;
         let archives = search::archive_summaries(&conn, 500)?;
         Ok(json!({ "archives": archives }))
     })
@@ -313,9 +404,9 @@ async fn list_archives(State(state): State<AppState>) -> Result<Json<Value>, Api
 }
 
 async fn list_imports(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Value, anyhow::Error> {
-        let conn = db::open_db(&path)?;
+        let conn = pool.get()?;
         let imports = db::list_imports(&conn, 500)?;
         Ok(json!({
             "imports": imports.iter().map(db::ImportRow::public_json).collect::<Vec<_>>()
@@ -470,9 +561,9 @@ async fn import_detail(
     State(state): State<AppState>,
     AxumPath(import_id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Option<Value>, SearchError> {
-        let conn = db::open_db(&path)?;
+        let conn = pool.get()?;
         search::import_detail(&conn, import_id)
     })
     .await??;
@@ -480,6 +571,15 @@ async fn import_detail(
         Some(payload) => Ok(Json(payload)),
         None => Err(ApiError::not_found("Import not found.")),
     }
+}
+
+async fn delete_import(
+    State(state): State<AppState>,
+    AxumPath(import_id): AxumPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    let jobs = state.jobs.clone();
+    tokio::task::spawn_blocking(move || jobs.delete_import(import_id)).await??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn retry_import(
@@ -637,9 +737,9 @@ async fn search(
         page,
         per_page,
     };
-    let settings = state.settings.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Value, SearchError> {
-        let conn = db::open_db(&settings.db_path)?;
+        let conn = pool.get()?;
         search::search_emails(&conn, params)
     })
     .await??;
@@ -650,9 +750,9 @@ async fn email_detail(
     State(state): State<AppState>,
     AxumPath(email_id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<Option<Value>, SearchError> {
-        let conn = db::open_db(&path)?;
+        let conn = pool.get()?;
         search::email_detail(&conn, email_id)
     })
     .await??;
@@ -666,10 +766,10 @@ async fn attachment_markdown(
     State(state): State<AppState>,
     AxumPath(attachment_id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let payload =
         tokio::task::spawn_blocking(move || -> Result<Option<Value>, SearchError> {
-            let conn = db::open_db(&path)?;
+            let conn = pool.get()?;
             search::attachment_markdown(&conn, attachment_id)
         })
         .await??;
@@ -683,9 +783,9 @@ async fn email_markdown(
     State(state): State<AppState>,
     AxumPath(email_id): AxumPath<i64>,
 ) -> Result<Response, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let record = tokio::task::spawn_blocking(move || -> Result<Option<(String, Option<String>)>, anyhow::Error> {
-        let conn = db::open_db(&path)?;
+        let conn = pool.get()?;
         use rusqlite::OptionalExtension;
         Ok(conn
             .query_row(
@@ -721,10 +821,10 @@ async fn attachment_download(
     State(state): State<AppState>,
     AxumPath(attachment_id): AxumPath<i64>,
 ) -> Result<Response, ApiError> {
-    let path = state.settings.db_path.clone();
+    let pool = state.pool.clone();
     let record = tokio::task::spawn_blocking(
         move || -> Result<Option<(String, Option<String>, Option<String>)>, anyhow::Error> {
-            let conn = db::open_db(&path)?;
+            let conn = pool.get()?;
             use rusqlite::OptionalExtension;
             Ok(conn
                 .query_row(
@@ -818,8 +918,9 @@ fn content_disposition(filename: &str) -> String {
 async fn events(State(state): State<AppState>) -> Response {
     let mut receiver = state.broker.subscribe();
     let settings = state.settings.clone();
+    let pool = state.pool.clone();
     let snapshot = tokio::task::spawn_blocking(move || -> Result<Value, SearchError> {
-        let conn = db::open_db(&settings.db_path)?;
+        let conn = pool.get()?;
         search::sse_snapshot(&conn, &settings)
     })
     .await
@@ -870,13 +971,14 @@ async fn serve_ui(method: Method, uri: Uri) -> Response {
     if requested.contains('\0') || requested.contains('\\') || requested.split('/').any(|part| part == "..") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let relative = if requested.is_empty() { "index.html" } else { requested };
+    let mut relative = if requested.is_empty() { "index.html" } else { requested };
     let mut asset = Assets::get(relative);
     if asset.is_none() {
         if requested.rsplit('/').next().is_some_and(|name| name.contains('.')) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        asset = Assets::get("index.html");
+        relative = "index.html";
+        asset = Assets::get(relative);
     }
     let Some(asset) = asset else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "frontend assets are missing").into_response();
@@ -902,8 +1004,4 @@ async fn serve_ui(method: Method, uri: Uri) -> Response {
         .header(CONTENT_LENGTH, length)
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-pub fn server_url(settings: &Settings) -> String {
-    format!("http://{}:{}", settings.host, settings.port)
 }

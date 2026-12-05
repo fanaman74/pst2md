@@ -66,8 +66,131 @@ impl JobManager {
         Ok(manager)
     }
 
-    pub fn broker(&self) -> EventBroker {
-        self.inner.broker.clone()
+    /// Signal all currently running imports to stop cleanly and checkpoint
+    /// before the process exits.
+    pub fn shutdown(&self) {
+        if let Ok(flags) = self.inner.cancel_flags.lock() {
+            for flag in flags.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Delete a finished, failed, or cancelled archive import. Shared emails
+    /// that also belong to other archives are reassigned rather than deleted;
+    /// exclusive emails, their FTS5 entries, exports, and attachments are removed.
+    /// Uploaded PST copies in `sources/` are deleted; local PST files are never touched.
+    pub fn delete_import(&self, import_id: i64) -> Result<(), JobError> {
+        let mut conn = db::open_db(&self.inner.settings.db_path)
+            .map_err(|error| JobError::Internal(error.to_string()))?;
+        let Some(row) = db::get_import(&conn, import_id)
+            .map_err(|error| JobError::Internal(error.to_string()))?
+        else {
+            return Err(JobError::NotFound);
+        };
+        if ["queued", "processing", "cancelling"].contains(&row.status.as_str()) {
+            return Err(JobError::Conflict(
+                "Cancel this import before removing it.".to_string(),
+            ));
+        }
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| JobError::Internal(error.to_string()))?;
+
+        // Re-check status inside the immediate transaction.
+        let status: Option<String> = {
+            use rusqlite::OptionalExtension;
+            tx.query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                params![import_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| JobError::Internal(error.to_string()))?
+        };
+        let Some(status) = status else {
+            return Err(JobError::NotFound);
+        };
+        if ["queued", "processing", "cancelling"].contains(&status.as_str()) {
+            return Err(JobError::Conflict(
+                "Cancel this import before removing it.".to_string(),
+            ));
+        }
+
+        // Preserve any email that is also linked to another archive.
+        tx.execute(
+            "UPDATE emails
+             SET import_id = (
+                 SELECT MIN(ea.import_id)
+                 FROM email_archives ea
+                 WHERE ea.email_id = emails.id AND ea.import_id != ?1
+             )
+             WHERE import_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM email_archives ea
+                   WHERE ea.email_id = emails.id AND ea.import_id != ?1
+               )",
+            params![import_id],
+        )
+        .map_err(|error| JobError::Internal(error.to_string()))?;
+
+        // Collect emails exclusive to this import for FTS and file cleanup.
+        let exclusive: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, markdown_path FROM emails WHERE import_id = ?1")
+                .map_err(|error| JobError::Internal(error.to_string()))?;
+            let rows = stmt
+                .query_map(params![import_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|error| JobError::Internal(error.to_string()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| JobError::Internal(error.to_string()))?
+        };
+
+        tx.execute(
+            "DELETE FROM emails_fts WHERE email_id IN (SELECT id FROM emails WHERE import_id = ?1)",
+            params![import_id],
+        )
+        .map_err(|error| JobError::Internal(error.to_string()))?;
+        tx.execute(
+            "DELETE FROM attachments_fts WHERE email_id IN (SELECT id FROM emails WHERE import_id = ?1)",
+            params![import_id],
+        )
+        .map_err(|error| JobError::Internal(error.to_string()))?;
+        tx.execute("DELETE FROM imports WHERE id = ?1", params![import_id])
+            .map_err(|error| JobError::Internal(error.to_string()))?;
+        tx.commit()
+            .map_err(|error| JobError::Internal(error.to_string()))?;
+
+        // Clean up exported Markdown files and extracted attachment directories.
+        for (email_id, markdown_path) in exclusive {
+            if let Some(md) = markdown_path {
+                if let Some(safe) = crate::search::resolve_safe_data_path(&self.inner.settings, &md) {
+                    let _ = std::fs::remove_file(safe);
+                }
+            }
+            let att_dir = self.inner.settings.attachments_dir().join(email_id.to_string());
+            if att_dir.is_dir() {
+                let _ = std::fs::remove_dir_all(att_dir);
+            }
+        }
+        // Only remove uploaded copies inside our own `sources/` directory.
+        if row.source_kind == "upload" {
+            let source = Path::new(&row.source_path);
+            if crate::utils::path_within(source, &self.inner.settings.sources_dir()) {
+                let _ = std::fs::remove_file(source);
+            }
+        }
+
+        self.inner.broker.publish(
+            "stats",
+            json!({
+                "import_deleted": import_id,
+            }),
+        );
+        Ok(())
     }
 
     fn recover(&self) -> Result<()> {

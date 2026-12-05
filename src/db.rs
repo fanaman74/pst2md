@@ -1,4 +1,6 @@
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -6,9 +8,6 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 use crate::utils::now_iso;
-
-pub const ACTIVE_STATUSES: &[&str] = &["queued", "processing", "cancelling"];
-pub const FINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled"];
 
 #[derive(Debug, Clone)]
 pub struct ImportRow {
@@ -151,54 +150,61 @@ fn read_tags(row: &Row<'_>) -> rusqlite::Result<Vec<String>> {
     })
 }
 
-#[derive(Debug, Clone)]
-pub struct AttachmentRow {
-    pub id: i64,
-    pub email_id: i64,
-    pub filename: String,
-    pub content_type: Option<String>,
-    pub size_bytes: i64,
-    pub raw_path: Option<String>,
-    pub markdown_path: Option<String>,
-    pub markdown_text: Option<String>,
-    pub conversion_status: String,
-    pub conversion_error: Option<String>,
-    pub is_inline: i64,
-    pub created_at: String,
+/// A lightweight pool of read-only SQLite connections to avoid re-opening the
+/// database, re-parsing the schema, and re-mapping WAL/mmap regions on every
+/// HTTP request.
+#[derive(Clone)]
+pub struct ReadPool {
+    db_path: Arc<PathBuf>,
+    idle: Arc<Mutex<Vec<Connection>>>,
+    max_idle: usize,
 }
 
-impl AttachmentRow {
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get("id")?,
-            email_id: row.get("email_id")?,
-            filename: row.get("filename")?,
-            content_type: row.get("content_type")?,
-            size_bytes: row.get("size_bytes")?,
-            raw_path: row.get("raw_path")?,
-            markdown_path: row.get("markdown_path")?,
-            markdown_text: row.get("markdown_text")?,
-            conversion_status: row.get("conversion_status")?,
-            conversion_error: row.get("conversion_error")?,
-            is_inline: row.get("is_inline")?,
-            created_at: row.get("created_at")?,
-        })
+pub struct PooledConnection {
+    conn: Option<Connection>,
+    idle: Arc<Mutex<Vec<Connection>>>,
+    max_idle: usize,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut idle) = self.idle.lock() {
+                if idle.len() < self.max_idle {
+                    idle.push(conn);
+                }
+            }
+        }
+    }
+}
+
+impl ReadPool {
+    pub fn new(db_path: PathBuf, max_idle: usize) -> Self {
+        Self {
+            db_path: Arc::new(db_path),
+            idle: Arc::new(Mutex::new(Vec::with_capacity(max_idle))),
+            max_idle: max_idle.max(1),
+        }
     }
 
-    pub fn public_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "email_id": self.email_id,
-            "filename": self.filename,
-            "content_type": self.content_type,
-            "size_bytes": self.size_bytes,
-            "conversion_status": self.conversion_status,
-            "conversion_error": self.conversion_error,
-            "is_inline": self.is_inline,
-            "created_at": self.created_at,
-            "has_markdown": self.markdown_path.is_some() && self.conversion_status == "converted",
-            "download_url": format!("/api/attachments/{}/download", self.id),
-            "markdown_url": format!("/api/attachments/{}/markdown", self.id),
+    pub fn get(&self) -> Result<PooledConnection> {
+        let cached = self.idle.lock().ok().and_then(|mut idle| idle.pop());
+        let conn = match cached {
+            Some(conn) => conn,
+            None => open_readonly_db(&self.db_path)?,
+        };
+        Ok(PooledConnection {
+            conn: Some(conn),
+            idle: self.idle.clone(),
+            max_idle: self.max_idle,
         })
     }
 }
@@ -211,6 +217,12 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", 268_435_456_i64)?;
+    Ok(conn)
+}
+
+pub fn open_readonly_db(path: &Path) -> Result<Connection> {
+    let conn = open_db(path)?;
+    conn.pragma_update(None, "query_only", "ON")?;
     Ok(conn)
 }
 
@@ -455,10 +467,6 @@ pub fn set_checkpoint(
         params![import_id, folder_id as i64, entry_id as i64, processed, now_iso()],
     )?;
     Ok(())
-}
-
-pub fn total_error_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))?)
 }
 
 #[cfg(test)]

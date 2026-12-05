@@ -209,6 +209,7 @@ pub fn report(settings: &Settings) -> Value {
         "storage": {
             "ok": storage.0,
             "data_dir": settings.data_dir.to_string_lossy(),
+            "storage_dir": settings.effective_storage_dir().to_string_lossy(),
             "writable": storage.0,
         },
         "checks": checks,
@@ -235,8 +236,8 @@ fn search_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
 }
 
 fn storage_check(settings: &Settings) -> (bool, String) {
-    let test_path = settings
-        .data_dir
+    let storage_root = settings.effective_storage_dir();
+    let test_path = storage_root
         .join(format!(".pst2md-write-test-{}", std::process::id()));
     let probe = OpenOptions::new()
         .create(true)
@@ -255,7 +256,7 @@ fn storage_check(settings: &Settings) -> (bool, String) {
         ),
         Err(error) => (
             false,
-            format!("Cannot write to {}: {error}", settings.data_dir.display()),
+            format!("Cannot write to {}: {error}", storage_root.display()),
         ),
     }
 }

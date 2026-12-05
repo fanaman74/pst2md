@@ -47,6 +47,7 @@ const EMPTY_FILTERS: SearchFilters = {
 
 const ACTIVE_STATUSES = new Set(["queued", "processing", "cancelling"]);
 const PER_PAGE = 30;
+const MAX_DETAIL_CACHE = 100;
 
 interface ToastState {
   id: number;
@@ -171,10 +172,22 @@ export default function App() {
   const refreshTimer = useRef<number | null>(null);
   const overviewAbort = useRef<AbortController | null>(null);
   const searchAbort = useRef<AbortController | null>(null);
+  const loadMoreAbort = useRef<AbortController | null>(null);
   const startupAbort = useRef<AbortController | null>(null);
   const latestCriteria = useRef("");
   const wasConnected = useRef(false);
   const notifyRef = useRef<(tone: ToastState["tone"], message: string) => void>(() => undefined);
+
+  const cacheDetail = useCallback((item: EmailDetail) => {
+    const cache = detailCache.current;
+    cache.delete(item.id);
+    cache.set(item.id, item);
+    while (cache.size > MAX_DETAIL_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
 
   const notify = useCallback((tone: ToastState["tone"], message: string) => {
     setToast({ id: Date.now(), tone, message });
@@ -283,10 +296,12 @@ export default function App() {
   useEffect(() => {
     const controller = new AbortController();
     searchAbort.current?.abort();
+    loadMoreAbort.current?.abort();
     searchAbort.current = controller;
     const criteria = JSON.stringify([debouncedQuery, filters]);
     latestCriteria.current = criteria;
     setSearchLoading(true);
+    setLoadingMore(false);
     setSearchLoaded(false);
     setSearchError(null);
 
@@ -338,6 +353,7 @@ export default function App() {
     }
     const cached = detailCache.current.get(selectedId);
     if (cached) {
+      cacheDetail(cached);
       setDetail(cached);
       setDetailError(null);
       setDetailLoading(false);
@@ -350,7 +366,7 @@ export default function App() {
     fetchEmail(selectedId, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        detailCache.current.set(data.id, data);
+        cacheDetail(data);
         setDetail(data);
       })
       .catch((error: unknown) => {
@@ -361,7 +377,7 @@ export default function App() {
         if (!controller.signal.aborted) setDetailLoading(false);
       });
     return () => controller.abort();
-  }, [selectedId, detailRetryTick]);
+  }, [selectedId, detailRetryTick, cacheDetail]);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -380,13 +396,48 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !intakeOpen && !isDesktop && selectedId !== null) {
+      if (event.key === "Escape" && !intakeOpen && !startupOpen && !isDesktop && selectedId !== null) {
         setSelectedId(null);
+        return;
+      }
+      if (intakeOpen || startupOpen || results.length === 0) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const editing =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+      if (editing) return;
+
+      const delta =
+        event.key === "ArrowDown" || event.key === "j"
+          ? 1
+          : event.key === "ArrowUp" || event.key === "k"
+            ? -1
+            : 0;
+      if (delta === 0) return;
+      event.preventDefault();
+      const currentIndex = results.findIndex((item) => item.id === selectedId);
+      const nextIndex =
+        currentIndex === -1
+          ? delta > 0
+            ? 0
+            : results.length - 1
+          : Math.min(results.length - 1, Math.max(0, currentIndex + delta));
+      const next = results[nextIndex];
+      if (next && next.id !== selectedId) {
+        setSelectedId(next.id);
+        window.requestAnimationFrame(() => {
+          document
+            .querySelector<HTMLElement>('.result-card[aria-current="true"]')
+            ?.scrollIntoView({ block: "nearest" });
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [intakeOpen, isDesktop, selectedId]);
+  }, [intakeOpen, startupOpen, isDesktop, selectedId, results]);
 
   const handleFiltersChange = useCallback((patch: Partial<SearchFilters>) => {
     setFilters((current) => ({ ...current, ...patch }));
@@ -399,11 +450,14 @@ export default function App() {
   async function loadMore() {
     if (loadingMore || results.length >= total) return;
     const criteria = latestCriteria.current;
+    loadMoreAbort.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbort.current = controller;
     setLoadingMore(true);
     try {
       const nextPage = page + 1;
-      const data = await fetchSearch(debouncedQuery, filters, nextPage, PER_PAGE);
-      if (latestCriteria.current !== criteria) return;
+      const data = await fetchSearch(debouncedQuery, filters, nextPage, PER_PAGE, controller.signal);
+      if (controller.signal.aborted || latestCriteria.current !== criteria) return;
       setResults((current) => {
         const seen = new Set(current.map((item) => item.id));
         return [...current, ...data.results.filter((item) => !seen.has(item.id))];
@@ -412,9 +466,10 @@ export default function App() {
       setTookMs(data.took_ms);
       setPage(nextPage);
     } catch (error) {
+      if (controller.signal.aborted) return;
       setSearchError(errorMessage(error, "More results could not be loaded."));
     } finally {
-      setLoadingMore(false);
+      if (!controller.signal.aborted) setLoadingMore(false);
     }
   }
 
@@ -426,6 +481,21 @@ export default function App() {
   const handleImportStarted = useCallback((job: ImportJob) => {
     setImports((current) => mergeImports(current, [job]));
   }, []);
+
+  const handleImportDeleted = useCallback(
+    (importId: number) => {
+      detailCache.current.clear();
+      setImports((current) => current.filter((job) => job.id !== importId));
+      setFilters((current) =>
+        current.archiveId === importId ? { ...current, archiveId: null } : current,
+      );
+      setRefreshTick((value) => value + 1);
+      void loadOverview(true);
+    },
+    [loadOverview],
+  );
+
+  const isDesktopShell = Boolean(window.__PST2MD_DESKTOP__) || startupReport?.mode === "desktop";
 
   const activeImport = useMemo(() => selectHeaderJob(imports), [imports]);
   const stats: ArchiveStats | null = overview?.stats ?? null;
@@ -473,13 +543,17 @@ export default function App() {
         <ReaderPane
           detail={detail}
           selectedId={selectedId}
+          searchQuery={debouncedQuery}
           loading={detailLoading}
           error={detailError}
           mobileOpen={mobileReaderOpen}
           hasAnyEmails={hasAnyEmails}
           onClose={() => setSelectedId(null)}
           onAddArchive={() => openIntake()}
-          onSearchSuggestion={(value) => {
+          onSearchSuggestion={(value, advanced) => {
+            if (advanced !== undefined) {
+              setFilters((current) => ({ ...current, advancedSearch: advanced }));
+            }
             setQuery(value);
             setSelectedId(null);
           }}
@@ -489,12 +563,14 @@ export default function App() {
 
       <IntakeModal
         open={intakeOpen}
+        desktop={isDesktopShell}
         focusImportId={intakeFocusId}
         imports={imports}
         capabilities={overview?.capabilities ?? null}
         limits={overview?.limits ?? null}
         onClose={() => setIntakeOpen(false)}
         onImportStarted={handleImportStarted}
+        onImportDeleted={handleImportDeleted}
         onUploadActivity={setUploadActivity}
         onNotify={notify}
       />
@@ -504,7 +580,7 @@ export default function App() {
         report={startupReport}
         loading={startupLoading}
         error={startupError}
-        desktop={Boolean(window.__PST2MD_DESKTOP__) || startupReport?.mode === "desktop"}
+        desktop={isDesktopShell}
         onRetry={() => void loadStartup(true)}
         onClose={() => setStartupOpen(false)}
         onAddArchive={() => {

@@ -73,6 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_emails_import ON emails(import_id);
 CREATE INDEX IF NOT EXISTS idx_emails_folder ON emails(folder);
 CREATE INDEX IF NOT EXISTS idx_emails_date ON emails(date_utc DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_sender_addr ON emails(sender_address COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_emails_sender_name ON emails(sender_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_emails_has_att ON emails(has_attachments, date_utc DESC);
 
 CREATE TABLE IF NOT EXISTS email_archives (

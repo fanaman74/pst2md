@@ -44,11 +44,14 @@ The local API still listens on `127.0.0.1:8765` for the embedded UI, but the def
 
 Use `--data-dir` or `PST2MD_DATA_DIR` to keep the library somewhere else.
 
-### Move the database
+### Move the database or file storage
 
-Click the **Local only** pill, choose **Move…** under **Database location**, enter a folder on a local drive, then close and reopen pst2md. The database is copied before the app opens it, checked, and the old file is deleted. If the move fails, the old database stays in use and the panel shows why. Attachments, exports, and uploads stay in the data folder.
+Click the **Local only** pill to manage storage locations:
 
-The new location is saved in `data\db-location.json`. If the database is missing from that location (for example, the drive is unplugged), pst2md stops with an error and does not start an empty library. `--db-path` / `PST2MD_DB_PATH` override the saved location and disable moving. Network shares and mapped network drives are rejected, and pst2md stops with an explanation if its database is on one.
+- **Database location (local drive only):** Choose **Move…** (or click **Browse…** in the desktop window), pick a folder on a local drive, then close and reopen pst2md. A native progress window shows copy and integrity-check progress before the main window opens. If the move fails, the old database stays in use and the panel shows why. Network shares and mapped network drives are rejected for SQLite, even when set via `--db-path` / `PST2MD_DB_PATH`.
+- **File storage (attachments, exports & uploads):** Choose **Move…** under **File storage** to place `attachments\`, `exports\`, and `sources\` in a separate folder — including a secondary disk or mapped network drive/NAS — while keeping `pst2md.db` fast and safe on a local drive. `--storage-dir` / `PST2MD_STORAGE_DIR` override the saved location and disable moving from the UI.
+
+Saved locations are kept in `data\db-location.json`. If a moved database or storage folder is missing on launch (for example, the drive is unplugged), pst2md stops with an error and does not start an empty library.
 
 ---
 
@@ -159,6 +162,7 @@ The executable looks for `.env` in the working directory and beside the executab
 | --- | --- | --- |
 | `--data-dir` | `PST2MD_DATA_DIR` | `data` beside the executable |
 | `--db-path` | `PST2MD_DB_PATH` | `<data-dir>/pst2md.db` |
+| `--storage-dir` | `PST2MD_STORAGE_DIR` | `<data-dir>` (optional separate folder for attachments/exports/sources) |
 | `--host` | `PST2MD_HOST` | `127.0.0.1` |
 | `--port` | `PST2MD_PORT` | `8765` |
 | `--chunk-size` | `PST2MD_CHUNK_SIZE` | `52428800` (50 MiB) |
@@ -272,11 +276,9 @@ src/
 frontend/            React 19 + TypeScript + Tailwind source
 frontend/dist/       production UI embedded into the executable
 tests/               Rust integration tests
-backend/             earlier Python implementation, kept for reference only
-pyproject.toml       earlier Python project file, not used by the executable
 ```
 
-The executable does not read `backend/`, `pyproject.toml`, `.venv/`, `frontend/dist/`, or any Node modules at runtime.
+The executable does not read `frontend/dist/` or any Node modules at runtime.
 
 ---
 
@@ -293,6 +295,7 @@ Same-origin JSON API used by the bundled UI:
 | GET | `/api/imports` | Import history |
 | POST | `/api/imports/local` | Queue a local `.pst`/`.ost` path with optional `tags` |
 | GET | `/api/imports/{id}` | Import detail + recent errors |
+| DELETE | `/api/imports/{id}` | Remove a finished/failed/cancelled archive and its exclusive emails |
 | POST | `/api/imports/{id}/retry` | Retry failed/cancelled import |
 | POST | `/api/imports/{id}/cancel` | Cancel active import |
 | POST | `/api/uploads/init` | Start/resume a chunked upload with optional `tags` |
@@ -306,9 +309,13 @@ Same-origin JSON API used by the bundled UI:
 | GET | `/api/attachments/{id}/download` | Download the original file |
 | GET | `/api/attachments/{id}/markdown` | Extracted attachment text |
 | GET | `/api/events` | SSE snapshots and import progress |
-| GET | `/api/database` | Database location and any pending move |
+| GET | `/api/database` | Database & file-storage locations and any pending moves |
 | POST | `/api/database/move` | Move the database to `folder` on next launch |
-| DELETE | `/api/database/move` | Cancel the pending move |
+| DELETE | `/api/database/move` | Cancel the pending database move |
+| POST | `/api/storage/move` | Move attachments/exports/sources to `folder` on next launch |
+| DELETE | `/api/storage/move` | Cancel the pending file-storage move |
+| POST | `/api/dialogs/pick-archive` | Open native Windows `.pst`/`.ost` picker (desktop mode) |
+| POST | `/api/dialogs/pick-folder` | Open native Windows folder picker (desktop mode) |
 
 File downloads are restricted to canonical paths inside the configured `attachments/` and `exports/` roots. In the desktop window they are handed to WebView2's normal download flow, so they land in the user's Downloads folder; in headless mode the browser handles them normally.
 
@@ -339,9 +346,3 @@ A pre-migration database backup created during the Rust conversion lives under `
 - The desktop window requires the Windows WebView2 Runtime. Windows 11 and current Windows 10 include it; if it is missing, pst2md reports that in a native error dialog. The executable still runs with `--headless` without a window.
 - Closing the desktop window stops the local service. An import checkpoints continuously and resumes on the next launch; give it a moment to finish the current batch before closing.
 - There is no authentication; the default loopback binding is the security boundary.
-
----
-
-## Earlier Python implementation
-
-The first version of pst2md used FastAPI, `pypff`, and Python document converters. That code is retained in `backend/` and `pyproject.toml` for reference and fallback, but the shipped executable does not import or launch it. You can remove `backend/`, `pyproject.toml`, and `.venv/` without affecting the Rust app.

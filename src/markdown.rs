@@ -10,12 +10,12 @@ use serde::Serialize;
 
 use crate::config::Settings;
 use crate::utils::{
-    escape_markdown_link_label, now_iso, relative_posix, sanitize_filename, slugify, truncate_text,
+    escape_markdown_link_label, relative_posix, sanitize_filename, slugify, truncate_text,
 };
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "xlsx", "xlsm", "xls", "pptx", "txt", "md", "markdown", "html", "htm", "eml",
-    "msg",
+    "pdf", "docx", "xlsx", "xlsm", "xls", "pptx", "csv", "txt", "md", "markdown", "log", "html",
+    "htm", "eml", "msg",
 ];
 
 const MAX_ZIP_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
@@ -136,18 +136,24 @@ fn truncate_input(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+fn html_converter() -> &'static htmd::HtmlToMarkdown {
+    static CONVERTER: OnceLock<htmd::HtmlToMarkdown> = OnceLock::new();
+    CONVERTER.get_or_init(|| {
+        htmd::HtmlToMarkdown::builder()
+            .skip_tags(vec![
+                "script", "style", "head", "meta", "link", "iframe", "object", "embed", "noscript",
+                "svg", "canvas", "img", "input", "button", "form", "template",
+            ])
+            .build()
+    })
+}
+
 pub fn html_to_markdown(html: &str, max_bytes: usize) -> String {
     if html.trim().is_empty() {
         return String::new();
     }
     let html = truncate_input(html, max_bytes);
-    let converter = htmd::HtmlToMarkdown::builder()
-        .skip_tags(vec![
-            "script", "style", "head", "meta", "link", "iframe", "object", "embed", "noscript",
-            "svg", "canvas", "img", "input", "button", "form", "template",
-        ])
-        .build();
-    let markdown = converter
+    let markdown = html_converter()
         .convert(html)
         .unwrap_or_else(|_| mail_markdown::html_to_text(html));
     cleanup_markdown(&markdown)
@@ -463,6 +469,9 @@ fn docx_markdown(path: &Path) -> Result<String> {
 }
 
 fn pptx_markdown(path: &Path) -> Result<String> {
+    if is_ole_document(path) {
+        bail!("The presentation is password-protected or in a legacy binary PowerPoint format.");
+    }
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|error| anyhow!("could not read PowerPoint archive: {error}"))?;
@@ -587,7 +596,11 @@ fn xlsx_markdown(path: &Path, max_rows: usize, max_cols: usize) -> Result<String
 }
 
 fn csv_markdown(path: &Path, max_rows: usize, max_cols: usize) -> Result<String> {
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
+    let text = read_text_file(path)?;
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
     let mut rows = Vec::new();
     let mut truncated = false;
     for record in reader.records() {
@@ -614,7 +627,7 @@ fn csv_markdown(path: &Path, max_rows: usize, max_cols: usize) -> Result<String>
     Ok(markdown)
 }
 
-fn pdf_markdown(path: &Path, max_pages: usize) -> ConversionResult {
+fn pdf_markdown(path: &Path, max_pages: usize, max_body_bytes: usize) -> ConversionResult {
     let result = catch_unwind(AssertUnwindSafe(|| {
         pdf_extract::extract_text_by_pages(path)
     }));
@@ -635,7 +648,7 @@ fn pdf_markdown(path: &Path, max_pages: usize) -> ConversionResult {
     let total = pages.len();
     let mut sections = Vec::new();
     for (index, page) in pages.into_iter().take(max_pages).enumerate() {
-        let markdown = plain_text_to_markdown(&page, 20 * 1024 * 1024);
+        let markdown = plain_text_to_markdown(&page, max_body_bytes);
         if !markdown.is_empty() {
             sections.push(format!("## Page {}\n\n{}", index + 1, markdown));
         }
@@ -659,7 +672,7 @@ fn eml_markdown(path: &Path) -> Result<String> {
     Ok(mail.markdown)
 }
 
-fn msg_markdown(path: &Path) -> Result<String> {
+fn msg_markdown(path: &Path, max_body_bytes: usize) -> Result<String> {
     let outlook = msg_parser::Outlook::from_path(path)
         .map_err(|error| anyhow!("Could not read Outlook .msg file: {error}"))?;
     let subject = if outlook.subject.trim().is_empty() {
@@ -668,9 +681,9 @@ fn msg_markdown(path: &Path) -> Result<String> {
         outlook.subject.clone()
     };
     let body_markdown = if !outlook.html.trim().is_empty() {
-        html_to_markdown(&outlook.html, 20 * 1024 * 1024)
+        html_to_markdown(&outlook.html, max_body_bytes)
     } else {
-        plain_text_to_markdown(&outlook.body, 20 * 1024 * 1024)
+        plain_text_to_markdown(&outlook.body, max_body_bytes)
     };
     let mut out = format!("# {subject}\n");
     if !outlook.sender.name.is_empty() || !outlook.sender.email.is_empty() {
@@ -724,7 +737,7 @@ pub fn convert_attachment(
     }
     let ext = conversion_extension(filename, content_type);
     let result = match ext.as_str() {
-        "pdf" => pdf_markdown(path, settings.max_pdf_pages),
+        "pdf" => pdf_markdown(path, settings.max_pdf_pages, settings.max_body_bytes),
         "docx" => result_to_conversion(docx_markdown(path)),
         "xlsx" | "xlsm" | "xls" => result_to_conversion(xlsx_markdown(
             path,
@@ -745,7 +758,7 @@ pub fn convert_attachment(
             read_text_file(path).map(|text| html_to_markdown(&text, settings.max_body_bytes)),
         ),
         "eml" => result_to_conversion(eml_markdown(path)),
-        "msg" => result_to_conversion(msg_markdown(path)),
+        "msg" => result_to_conversion(msg_markdown(path, settings.max_body_bytes)),
         "doc" | "ppt" => ConversionResult::unsupported(
             "Legacy binary Office format (.doc/.ppt) is not supported for text extraction. The original file is still available.",
         ),
@@ -924,25 +937,21 @@ pub fn attachment_markdown_path(raw_path: &Path, stem: &str) -> PathBuf {
 }
 
 pub fn write_markdown_atomic(path: &Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension(format!("md.{}.tmp", uuid::Uuid::new_v4().simple()));
-    fs::write(&temp, contents.as_bytes())?;
-    fs::rename(&temp, path)?;
-    Ok(())
+    write_bytes_atomic(path, contents.as_bytes())
 }
 
 pub fn write_bytes_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("bin.{}.tmp", uuid::Uuid::new_v4().simple()));
-    fs::write(&temp, contents)?;
-    fs::rename(&temp, path)?;
+    let temp = path.with_extension(format!("pst2md.{}.tmp", uuid::Uuid::new_v4().simple()));
+    if let Err(error) = fs::write(&temp, contents) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
     Ok(())
-}
-
-pub fn now_date() -> String {
-    now_iso()
 }

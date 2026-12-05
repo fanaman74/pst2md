@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,11 @@ pub struct Cli {
     /// SQLite database file (defaults to <data-dir>/pst2md.db).
     #[arg(long, env = "PST2MD_DB_PATH")]
     pub db_path: Option<PathBuf>,
+
+    /// Optional separate directory for attachments, exports, and uploaded sources
+    /// (can be on a secondary or network drive while keeping pst2md.db local).
+    #[arg(long, env = "PST2MD_STORAGE_DIR")]
+    pub storage_dir: Option<PathBuf>,
 
     #[arg(long, env = "PST2MD_HOST", default_value = "127.0.0.1")]
     pub host: String,
@@ -69,6 +74,10 @@ pub struct Settings {
     pub db_path: PathBuf,
     /// `db_path` was given explicitly, so it cannot be moved from the UI.
     pub db_path_pinned: bool,
+    /// Optional separate root for attachments, exports, and assembled sources.
+    pub storage_dir: Option<PathBuf>,
+    /// `storage_dir` was given explicitly, so it cannot be moved from the UI.
+    pub storage_dir_pinned: bool,
     pub host: IpAddr,
     pub port: u16,
     pub chunk_size: u64,
@@ -113,6 +122,10 @@ impl Settings {
             cwd.as_path(),
             cli.db_path.unwrap_or_else(|| data_dir.join("pst2md.db")),
         );
+        let storage_dir_pinned = cli.storage_dir.is_some();
+        let storage_dir = cli
+            .storage_dir
+            .map(|path| resolve_path(cwd.as_path(), path));
         let allowed_source_dirs = cli
             .allowed_source_dirs
             .into_iter()
@@ -122,6 +135,8 @@ impl Settings {
             data_dir,
             db_path,
             db_path_pinned,
+            storage_dir,
+            storage_dir_pinned,
             host,
             port: cli.port,
             chunk_size: cli.chunk_size,
@@ -137,20 +152,8 @@ impl Settings {
         })
     }
 
-    pub fn loopback_host(&self) -> IpAddr {
-        if self.host.is_loopback() {
-            self.host
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        }
-    }
-
-    pub fn is_loopback(&self) -> bool {
-        self.host.is_loopback()
-    }
-
-    pub fn urls(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+    pub fn effective_storage_dir(&self) -> &Path {
+        self.storage_dir.as_deref().unwrap_or(&self.data_dir)
     }
 
     pub fn uploads_dir(&self) -> PathBuf {
@@ -162,27 +165,19 @@ impl Settings {
     }
 
     pub fn sources_dir(&self) -> PathBuf {
-        self.data_dir.join("sources")
+        self.effective_storage_dir().join("sources")
     }
 
     pub fn exports_dir(&self) -> PathBuf {
-        self.data_dir.join("exports")
+        self.effective_storage_dir().join("exports")
     }
 
     pub fn attachments_dir(&self) -> PathBuf {
-        self.data_dir.join("attachments")
+        self.effective_storage_dir().join("attachments")
     }
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
-    }
-
-    pub fn allowed_source(&self, path: &Path) -> bool {
-        if self.allowed_source_dirs.is_empty() {
-            return true;
-        }
-        let resolved = normalize_path(path);
-        self.allowed_source_dirs.iter().any(|root| resolved.starts_with(root))
     }
 
     pub fn ensure_directories(&self) -> Result<()> {

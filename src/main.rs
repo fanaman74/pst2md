@@ -17,6 +17,7 @@ use pst2md::uploads::UploadService;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    load_dotenv();
     let headless = wants_headless();
     if let Err(error) = run() {
         let message = format!("{error:#}");
@@ -40,7 +41,6 @@ fn wants_headless() -> bool {
 }
 
 fn run() -> Result<()> {
-    load_dotenv();
     let cli = Cli::parse();
     let mut settings = Settings::from_cli(cli)?;
     init_logging();
@@ -66,19 +66,21 @@ fn run() -> Result<()> {
         .build()
         .context("could not start the local service runtime")?;
 
-    let url = runtime.block_on(async {
+    let (url, jobs) = runtime.block_on(async {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .context("could not adopt the local listening socket")?;
         let address = listener.local_addr()?;
         db::init_db(&settings.db_path)?;
-        db::reconcile_data_paths(&settings.db_path, &settings.data_dir)?;
+        db::reconcile_data_paths(&settings.db_path, settings.effective_storage_dir())?;
+        let pool = db::ReadPool::new(settings.db_path.clone(), 6);
         let broker = EventBroker::new();
         let jobs = JobManager::start(settings.clone(), broker.clone())?;
         let uploads = UploadService::new(settings.clone());
         let state = AppState {
             settings: settings.clone(),
+            pool,
             broker,
-            jobs,
+            jobs: jobs.clone(),
             uploads,
             started_at: Instant::now(),
         };
@@ -103,19 +105,26 @@ fn run() -> Result<()> {
         } else {
             display_host
         };
-        Ok::<String, anyhow::Error>(format!("http://{display_host}:{}", address.port()))
+        Ok::<(String, Arc<JobManager>), anyhow::Error>((
+            format!("http://{display_host}:{}", address.port()),
+            jobs,
+        ))
     })?;
 
     if settings.headless {
         println!("pst2md {}", env!("CARGO_PKG_VERSION"));
         println!("  data:     {}", settings.data_dir.display());
         println!("  database: {}", settings.db_path.display());
+        if let Some(storage) = &settings.storage_dir {
+            println!("  storage:  {}", storage.display());
+        }
         println!("  api:      {url}");
         println!("  mode:     headless");
         println!("Press Ctrl+C to stop.");
         runtime.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+        jobs.shutdown();
         runtime.shutdown_timeout(Duration::from_secs(5));
         return Ok(());
     }
@@ -123,6 +132,7 @@ fn run() -> Result<()> {
     #[cfg(windows)]
     {
         pst2md::desktop::run_window(url, &settings)?;
+        jobs.shutdown();
         runtime.shutdown_timeout(Duration::from_secs(5));
         Ok(())
     }

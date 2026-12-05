@@ -15,7 +15,6 @@ path = "src/main.rs"
 anyhow = "1"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["json", "query", "macros"] }
-bytes = "1"
 calamine = { version = "0.39", features = ["dates"] }
 chardetng = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -27,7 +26,6 @@ futures-util = "0.3"
 hex = "0.4"
 htmd = "0.7"
 mail-markdown = "0.2"
-mail-parser = { version = "0.11", features = ["full_encoding"] }
 mime_guess = "2"
 msg_parser = "0.3"
 outlook-pst = { package = "outlook-pst-ost", version = "1.3" }
@@ -44,9 +42,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
@@ -55,15 +51,24 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [target.'cfg(windows)'.dependencies]
 tao = "0.37"
 wry = { version = "0.57", features = ["devtools"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 codegen-units = 1

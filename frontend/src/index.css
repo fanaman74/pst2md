@@ -3956,3 +3956,138 @@ button {
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
+
+/* ------------------------------------------- review polish & new controls */
+.path-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.path-input-row .path-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.db-location-badge {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-pine-soft);
+  color: var(--color-pine);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.job-errors-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-rust);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.import-errors-panel {
+  margin-top: 12px;
+  padding: 10px 11px;
+  border: 1px solid #e5c9b9;
+  border-radius: 8px;
+  background: #fdf8f3;
+}
+
+.import-errors-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: #7b3b29;
+  font-size: 9px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.import-errors-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-error-item {
+  padding: 6px 8px;
+  border: 1px solid rgba(213, 182, 165, 0.7);
+  border-radius: 6px;
+  background: var(--color-paper);
+}
+
+.import-error-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 9px;
+  color: var(--color-ink-soft);
+}
+
+.import-error-scope {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--color-rust-soft);
+  color: #83412d;
+  font-size: 8px;
+  font-weight: 650;
+  text-transform: uppercase;
+}
+
+.import-error-text {
+  margin: 4px 0 0;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #743c2b;
+  word-break: break-word;
+}
+
+.danger-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid #c97f66;
+  border-radius: 7px;
+  background: var(--color-rust);
+  color: #fffdf8;
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #8f432c;
+}
+
+.danger-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.email-prose mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--color-highlight);
+  color: var(--color-ink);
+}

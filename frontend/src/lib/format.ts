@@ -75,22 +75,9 @@ export function formatEta(seconds: number | null | undefined): string {
   return rest ? `About ${hours}h ${rest}m` : `About ${hours}h`;
 }
 
-export function initials(name: string, address: string): string {
-  const source = name.trim() || address.trim();
-  if (!source) return "?";
-  const parts = source.split(/[\s@._-]+/).filter(Boolean);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
 export function senderLabel(name: string, address: string): string {
   if (name && address && name.toLowerCase() !== address.toLowerCase()) return name;
   return name || address || "Unknown sender";
-}
-
-export function senderDetail(name: string, address: string): string {
-  if (name && address && name.toLowerCase() !== address.toLowerCase()) return address;
-  return "";
 }
 
 export function folderName(folder: string): string {
@@ -98,25 +85,9 @@ export function folderName(folder: string): string {
   return parts[parts.length - 1] || "Unfiled";
 }
 
-export function folderParents(folder: string): string {
-  const parts = folder.split("/").filter(Boolean);
-  return parts.slice(0, -1).join(" / ");
-}
-
 export function fileExtension(filename: string): string {
   const match = /\.([a-z0-9]{1,8})$/i.exec(filename || "");
   return match ? match[1].toLowerCase() : "file";
-}
-
-export function stripMarkdown(markdown: string): string {
-  return markdown
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/[#>*_`~-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 export function stageLabel(stage: string): string {
@@ -151,10 +122,6 @@ export function statusTone(status: string): "active" | "done" | "error" | "muted
   if (status === "failed") return "error";
   if (status === "processing" || status === "queued" || status === "cancelling") return "active";
   return "muted";
-}
-
-export function plural(value: number, singular: string, pluralValue?: string): string {
-  return value === 1 ? singular : pluralValue ?? `${singular}s`;
 }
 
 export function clamp(value: number, min: number, max: number): number {

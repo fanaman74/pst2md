@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use chrono::{Datelike, NaiveDate, SecondsFormat};
+use chrono::{NaiveDate, SecondsFormat};
 use regex::Regex;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -525,12 +525,6 @@ pub fn search_emails(conn: &Connection, params: SearchParams) -> Result<JsonValu
     if query.chars().count() > 4096 {
         return Err(SearchError::BadRequest("Search query is too long.".to_string()));
     }
-    let q = if params.literal {
-        let expression = literal_fts_query(query);
-        if expression.is_empty() && !query.is_empty() { "\"\"".to_string() } else { expression }
-    } else {
-        query.to_string()
-    };
     let filters = Filters::from_params(&params)?;
     let filter_sql = filters.clause();
     let filter_values = filters.values();
@@ -539,6 +533,27 @@ pub fn search_emails(conn: &Connection, params: SearchParams) -> Result<JsonValu
     // for date_to internally.
     filters_json["date_from"] = json!(params.date_from.clone().filter(|value| !value.is_empty()));
     filters_json["date_to"] = json!(params.date_to.clone().filter(|value| !value.is_empty()));
+
+    let q = if params.literal {
+        let expression = literal_fts_query(query);
+        if expression.is_empty() && !query.is_empty() {
+            // Input contained only punctuation/quotes with no searchable terms.
+            return Ok(json!({
+                "query": query,
+                "mode": "search",
+                "page": page,
+                "per_page": per_page,
+                "total": 0,
+                "total_pages": 1,
+                "took_ms": started.elapsed().as_millis() as i64,
+                "results": [],
+                "filters": filters_json,
+            }));
+        }
+        expression
+    } else {
+        query.to_string()
+    };
 
     let (total, rows, search_scores): (i64, Vec<EmailRecord>, Vec<Option<f64>>) = if q.is_empty() {
         let count_sql = format!("SELECT COUNT(*) AS n FROM emails e WHERE {filter_sql}");
@@ -575,44 +590,66 @@ pub fn search_emails(conn: &Connection, params: SearchParams) -> Result<JsonValu
                 WHERE attachments_fts MATCH ? AND {filter_sql}
              )"
         );
-        let mut count_values = Vec::with_capacity(2 + filter_values.len() * 2);
-        count_values.push(Value::Text(q.clone()));
-        count_values.extend(filter_values.iter().cloned());
-        count_values.push(Value::Text(q.clone()));
-        count_values.extend(filter_values.iter().cloned());
-        let count_sql =
-            format!("{hits_cte} SELECT COUNT(*) AS n FROM (SELECT email_id FROM hits GROUP BY email_id)");
-        let total: i64 = conn
-            .query_row(&count_sql, params_from_iter(count_values.iter()), |row| row.get(0))
-            .map_err(map_search_db_error)?;
+        let mut base_values = Vec::with_capacity(2 + filter_values.len() * 2);
+        base_values.push(Value::Text(q.clone()));
+        base_values.extend(filter_values.iter().cloned());
+        base_values.push(Value::Text(q.clone()));
+        base_values.extend(filter_values.iter().cloned());
         let rows_sql = format!(
-            "{hits_cte}
-             SELECT e.*, i.source_name AS source_name, MIN(h.score) AS search_score
-             FROM hits h
-             JOIN emails e ON e.id = h.email_id
+            "{hits_cte},
+             grouped AS (
+                SELECT h.email_id, MIN(h.score) AS search_score
+                FROM hits h
+                GROUP BY h.email_id
+             )
+             SELECT e.*, i.source_name AS source_name, g.search_score AS search_score,
+                    COUNT(*) OVER() AS total_hits
+             FROM grouped g
+             JOIN emails e ON e.id = g.email_id
              LEFT JOIN imports i ON i.id = e.import_id
-             GROUP BY h.email_id
-             ORDER BY search_score ASC, e.date_utc IS NULL, e.date_utc DESC, e.id DESC
+             ORDER BY g.search_score ASC, e.date_utc IS NULL, e.date_utc DESC, e.id DESC
              LIMIT ? OFFSET ?"
         );
-        let mut row_values = count_values.clone();
+        let mut row_values = base_values.clone();
         row_values.push(Value::Integer(per_page));
         row_values.push(Value::Integer(offset));
         let mut stmt = conn.prepare(&rows_sql)?;
         let mut rows = stmt.query(params_from_iter(row_values.iter())).map_err(map_search_db_error)?;
         let mut records = Vec::new();
         let mut scores = Vec::new();
+        let mut total: Option<i64> = None;
         while let Some(row) = rows.next().map_err(map_search_db_error)? {
+            if total.is_none() {
+                total = Some(row.get::<_, i64>("total_hits")?);
+            }
             records.push(EmailRecord::from_row(row)?);
             scores.push(row.get::<_, Option<f64>>("search_score")?);
         }
+        drop(rows);
+        drop(stmt);
+        let total = match total {
+            Some(n) => n,
+            None if offset > 0 => {
+                let count_sql = format!(
+                    "{hits_cte} SELECT COUNT(*) AS n FROM (SELECT email_id FROM hits GROUP BY email_id)"
+                );
+                conn.query_row(&count_sql, params_from_iter(base_values.iter()), |row| row.get(0))
+                    .map_err(map_search_db_error)?
+            }
+            None => 0,
+        };
         (total, records, scores)
     };
 
-    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let email_matches = email_snippets(conn, &q, &ids).unwrap_or_else(|_| HashMap::new());
-    let attachment_matches =
-        attachment_snippets(conn, &q, &ids).unwrap_or_else(|_| HashMap::new());
+    let (email_matches, attachment_matches) = if q.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        (
+            email_snippets(conn, &q, &ids).unwrap_or_else(|_| HashMap::new()),
+            attachment_snippets(conn, &q, &ids).unwrap_or_else(|_| HashMap::new()),
+        )
+    };
     let mut results = Vec::with_capacity(rows.len());
     for (index, email) in rows.iter().enumerate() {
         let mut item = email.public_json(false);
@@ -746,6 +783,19 @@ pub fn get_facets(conn: &Connection) -> Result<JsonValue, SearchError> {
     }))
 }
 
+fn import_status_counts(conn: &Connection) -> Result<serde_json::Map<String, JsonValue>, SearchError> {
+    let mut import_counts = serde_json::Map::new();
+    let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM imports GROUP BY status")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (status, count) = row?;
+        import_counts.insert(status, JsonValue::from(count));
+    }
+    Ok(import_counts)
+}
+
 pub fn basic_stats(conn: &Connection, settings: &Settings) -> Result<JsonValue, SearchError> {
     let (emails, attachments, emails_with_attachments): (i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(attachment_count), 0), COALESCE(SUM(has_attachments), 0) FROM emails",
@@ -757,17 +807,7 @@ pub fn basic_stats(conn: &Connection, settings: &Settings) -> Result<JsonValue, 
         [],
         |row| row.get(0),
     )?;
-    let mut import_counts = serde_json::Map::new();
-    {
-        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM imports GROUP BY status")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (status, count) = row?;
-            import_counts.insert(status, JsonValue::from(count));
-        }
-    }
+    let import_counts = import_status_counts(conn)?;
     let database_size = std::fs::metadata(&settings.db_path).ok().map(|meta| meta.len() as i64);
     Ok(json!({
         "emails": emails,
@@ -781,20 +821,10 @@ pub fn basic_stats(conn: &Connection, settings: &Settings) -> Result<JsonValue, 
 
 pub fn capabilities(_settings: &Settings) -> JsonValue {
     json!({
-        "pypff": {
-            "available": false,
-            "version": null,
-            "package": "embedded pure-Rust PST parser"
-        },
-        "readpst": {
-            "available": false,
-            "path": null,
-            "version": null
-        },
+        "engine": "embedded-rust",
         "selected": "embedded",
-        "requested": "auto",
-        "reason": null,
-        "pst_ingest_available": true
+        "pst_ingest_available": true,
+        "reason": null
     })
 }
 
@@ -836,11 +866,11 @@ pub fn overview(conn: &Connection, settings: &Settings) -> Result<JsonValue, Sea
     let archives = archive_summaries(conn, 500)?;
     let errors: i64 = conn.query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))?;
     let mut stats = facets["stats"].clone();
-    if let Some(base) = basic_stats(conn, settings)?.as_object() {
-        for (key, value) in base {
-            stats[key] = value.clone();
-        }
-    }
+    stats["imports"] = JsonValue::Object(import_status_counts(conn)?);
+    stats["database_size"] = std::fs::metadata(&settings.db_path)
+        .ok()
+        .map(|meta| JsonValue::from(meta.len() as i64))
+        .unwrap_or(JsonValue::Null);
     stats["errors"] = JsonValue::from(errors);
     Ok(json!({
         "facets": facets,
@@ -886,6 +916,7 @@ pub fn email_detail(conn: &Connection, email_id: i64) -> Result<Option<JsonValue
     )?;
     let rows = stmt.query_map(params![email_id], |row| {
         let id: i64 = row.get(0)?;
+        let conversion_status: String = row.get(5)?;
         let markdown_text: Option<String> = row.get(9)?;
         let markdown_path: Option<String> = row.get(10)?;
         Ok(json!({
@@ -894,11 +925,11 @@ pub fn email_detail(conn: &Connection, email_id: i64) -> Result<Option<JsonValue
             "filename": row.get::<_, String>(2)?,
             "content_type": row.get::<_, Option<String>>(3)?,
             "size_bytes": row.get::<_, i64>(4)?,
-            "conversion_status": row.get::<_, String>(5)?,
+            "conversion_status": conversion_status,
             "conversion_error": row.get::<_, Option<String>>(6)?,
             "is_inline": row.get::<_, i64>(7)?,
             "created_at": row.get::<_, String>(8)?,
-            "has_markdown": markdown_text.is_some() || markdown_path.is_some(),
+            "has_markdown": conversion_status == "converted" && (markdown_text.is_some() || markdown_path.is_some()),
             "download_url": format!("/api/attachments/{id}/download"),
             "markdown_url": format!("/api/attachments/{id}/markdown"),
         }))
@@ -906,6 +937,23 @@ pub fn email_detail(conn: &Connection, email_id: i64) -> Result<Option<JsonValue
     for row in rows {
         attachments.push(row?);
     }
+    let archives = {
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.source_name
+             FROM email_archives ea
+             JOIN imports i ON i.id = ea.import_id
+             WHERE ea.email_id = ?1
+             ORDER BY i.id ASC",
+        )?;
+        let rows = stmt.query_map(params![email_id], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "source_name": row.get::<_, String>(1)?,
+            }))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    payload["archives"] = JsonValue::Array(archives);
     payload["attachments"] = JsonValue::Array(attachments);
     payload["markdown_download_url"] =
         JsonValue::String(format!("/api/emails/{email_id}/markdown"));
@@ -964,25 +1012,22 @@ pub fn import_detail(conn: &Connection, import_id: i64) -> Result<Option<JsonVal
     })))
 }
 
-pub fn date_range_label(earliest: Option<&str>, latest: Option<&str>) -> String {
-    match (earliest, latest) {
-        (Some(a), Some(b)) => format!("{} – {}", &a[..10.min(a.len())], &b[..10.min(b.len())]),
-        _ => "No dates".to_string(),
-    }
-}
-
 pub fn resolve_safe_data_path(settings: &Settings, stored: &str) -> Option<std::path::PathBuf> {
     let path = Path::new(stored);
     let canonical = path.canonicalize().ok()?;
-    if canonical.starts_with(settings.attachments_dir().canonicalize().ok()?)
-        || canonical.starts_with(settings.exports_dir().canonicalize().ok()?)
-    {
+    let in_attachments = settings
+        .attachments_dir()
+        .canonicalize()
+        .ok()
+        .is_some_and(|root| canonical.starts_with(root));
+    let in_exports = settings
+        .exports_dir()
+        .canonicalize()
+        .ok()
+        .is_some_and(|root| canonical.starts_with(root));
+    if in_attachments || in_exports {
         Some(canonical)
     } else {
         None
     }
-}
-
-pub fn _year_label(date: Option<&str>) -> Option<i32> {
-    parse_iso(date).map(|value| value.year())
 }

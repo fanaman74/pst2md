@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use encoding_rs::{BIG5, EUC_KR, GB18030, GBK, SHIFT_JIS, UTF_8, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258, WINDOWS_874};
+use encoding_rs::{BIG5, EUC_KR, GB18030, GBK, SHIFT_JIS, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258, WINDOWS_874};
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::messaging::attachment::{
     AnsiAttachment, Attachment, AttachmentData, UnicodeAttachment,
@@ -281,9 +281,4 @@ pub fn decode(bytes: &[u8], code_page: u32) -> String {
     };
     let (text, _, _) = encoding.decode(bytes);
     text.into_owned()
-}
-
-#[allow(dead_code)]
-fn _keep_utf8_referenced() -> &'static encoding_rs::Encoding {
-    UTF_8
 }

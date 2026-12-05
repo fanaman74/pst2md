@@ -2,6 +2,7 @@ import type {
   AttachmentMarkdown,
   EmailDetail,
   DatabaseLocation,
+  ImportError,
   ImportJob,
   Overview,
   SearchFilters,
@@ -87,8 +88,41 @@ export function cancelDatabaseMove(): Promise<DatabaseLocation> {
   return api<DatabaseLocation>("/api/database/move", { method: "DELETE" });
 }
 
-export function fetchImport(importId: number): Promise<{ import: ImportJob; errors: unknown[] }> {
-  return api(`/api/imports/${importId}`);
+export function requestStorageMove(folder: string): Promise<DatabaseLocation> {
+  return api<DatabaseLocation>("/api/storage/move", {
+    method: "POST",
+    body: JSON.stringify({ folder }),
+  });
+}
+
+export function cancelStorageMove(): Promise<DatabaseLocation> {
+  return api<DatabaseLocation>("/api/storage/move", { method: "DELETE" });
+}
+
+export async function pickArchiveFile(): Promise<string | null> {
+  const result = await api<{ path: string | null }>("/api/dialogs/pick-archive", {
+    method: "POST",
+  });
+  return result.path;
+}
+
+export async function pickFolder(title?: string): Promise<string | null> {
+  const result = await api<{ path: string | null }>("/api/dialogs/pick-folder", {
+    method: "POST",
+    body: JSON.stringify({ title }),
+  });
+  return result.path;
+}
+
+export function fetchImport(
+  importId: number,
+  signal?: AbortSignal,
+): Promise<{ import: ImportJob; errors: ImportError[] }> {
+  return api(`/api/imports/${importId}`, { signal });
+}
+
+export function deleteImport(importId: number): Promise<void> {
+  return api(`/api/imports/${importId}`, { method: "DELETE" });
 }
 
 export function fetchSearch(

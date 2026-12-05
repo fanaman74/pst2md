@@ -205,7 +205,7 @@ export function StartupModal({
               </div>
             </div>
 
-            <DatabaseLocationPanel />
+            <DatabaseLocationPanel desktop={desktop} />
 
             {report?.mode === "headless" && !desktop ? (
               <div className="startup-note">

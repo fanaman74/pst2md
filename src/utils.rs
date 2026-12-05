@@ -1,7 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 
 const WINDOWS_RESERVED: &[&str] = &[
@@ -45,13 +43,6 @@ pub fn filetime_to_iso(filetime: i64) -> Option<String> {
         .map(iso_utc)
 }
 
-pub fn current_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn sanitize_filename(name: &str, fallback: &str, max_len: usize) -> String {
     let name = name.replace('\\', "/");
     let base = name.rsplit('/').next().unwrap_or("");
@@ -70,15 +61,15 @@ pub fn sanitize_filename(name: &str, fallback: &str, max_len: usize) -> String {
     if clean.is_empty() {
         clean = fallback.to_string();
     }
-    if clean.len() > max_len {
+    if clean.chars().count() > max_len {
         let path = Path::new(&clean);
         let suffix = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .map(|ext| format!(".{}", &ext[..ext.len().min(16)]))
+            .map(|ext| format!(".{}", take_chars(ext, 16)))
             .unwrap_or_default();
         let stem_limit = max_len.saturating_sub(suffix.chars().count()).max(1);
-        let stem = clean.trim_end_matches(&suffix);
+        let stem = clean.strip_suffix(&suffix).unwrap_or(&clean);
         clean = format!("{}{}", take_chars(stem, stem_limit).trim_end_matches([' ', '.']), suffix);
     }
     let stem_upper = clean
@@ -142,16 +133,6 @@ pub fn path_within(path: &Path, root: &Path) -> bool {
         return false;
     };
     path.starts_with(root)
-}
-
-pub fn canonical_regular_file(path: &Path) -> Result<PathBuf> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| anyhow::anyhow!("file does not exist or is not readable"))?;
-    if !canonical.is_file() {
-        bail!("path is not a regular file");
-    }
-    Ok(canonical)
 }
 
 pub fn strip_illegal_xml_control(value: &str) -> String {

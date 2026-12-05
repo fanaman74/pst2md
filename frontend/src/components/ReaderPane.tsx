@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -28,14 +28,31 @@ import { MarkdownView } from "./MarkdownView";
 interface ReaderPaneProps {
   detail: EmailDetail | null;
   selectedId: number | null;
+  searchQuery?: string;
   loading: boolean;
   error: string | null;
   mobileOpen: boolean;
   hasAnyEmails: boolean;
   onClose: () => void;
   onAddArchive: () => void;
-  onSearchSuggestion: (query: string) => void;
+  onSearchSuggestion: (query: string, advanced?: boolean) => void;
   onRetry: () => void;
+}
+
+const FTS_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
+
+function extractHighlightTerms(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const terms: string[] = [];
+  const regex = /"([^"]+)"|([^\s"]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(trimmed)) !== null) {
+    const raw = (match[1] ?? match[2] ?? "").replace(/\*+$/g, "").trim();
+    if (!raw || FTS_OPERATORS.has(raw)) continue;
+    terms.push(raw);
+  }
+  return terms;
 }
 
 function RecipientLine({ label, recipients }: { label: string; recipients: string[] }) {
@@ -129,7 +146,13 @@ function AttachmentRow({
   );
 }
 
-function AttachmentPreview({ attachment }: { attachment: Attachment }) {
+function AttachmentPreview({
+  attachment,
+  highlightTerms,
+}: {
+  attachment: Attachment;
+  highlightTerms: string[];
+}) {
   const [markdown, setMarkdown] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -175,7 +198,7 @@ function AttachmentPreview({ attachment }: { attachment: Attachment }) {
         ) : error ? (
           <p className="preview-empty">{error}</p>
         ) : markdown ? (
-          <MarkdownView markdown={markdown} />
+          <MarkdownView markdown={markdown} highlightTerms={highlightTerms} />
         ) : (
           <p className="preview-empty">No extracted text is available for this attachment.</p>
         )}
@@ -187,6 +210,7 @@ function AttachmentPreview({ attachment }: { attachment: Attachment }) {
 export function ReaderPane({
   detail,
   selectedId,
+  searchQuery = "",
   loading,
   error,
   mobileOpen,
@@ -199,6 +223,7 @@ export function ReaderPane({
   const scrollRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLElement>(null);
   const [openAttachmentId, setOpenAttachmentId] = useState<number | null>(null);
+  const highlightTerms = useMemo(() => extractHighlightTerms(searchQuery), [searchQuery]);
 
   useEffect(() => {
     setOpenAttachmentId(null);
@@ -277,8 +302,18 @@ export function ReaderPane({
               ) : (
                 <div className="reader-suggestions">
                   <span className="label">Try a search</span>
-                  {['"forward curve"', "contract*", "risk AND review"].map((suggestion) => (
-                    <button key={suggestion} type="button" onClick={() => onSearchSuggestion(suggestion)}>
+                  {(
+                    [
+                      ['"meeting notes"', false],
+                      ["invoice*", true],
+                      ["budget AND review", true],
+                    ] as const
+                  ).map(([suggestion, advanced]) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => onSearchSuggestion(suggestion, advanced)}
+                    >
                       {suggestion}
                     </button>
                   ))}
@@ -336,7 +371,19 @@ export function ReaderPane({
               <div className="reader-folder-label" title={detail.folder}>
                 <Folder size={10} strokeWidth={1.7} />
                 <span>{detail.folder.split("/").filter(Boolean).join(" / ")}</span>
-                {detail.source_name ? (
+                {detail.archives && detail.archives.length > 0 ? (
+                  <span
+                    className="reader-source"
+                    title={`Source archive${detail.archives.length > 1 ? "s" : ""}: ${detail.archives
+                      .map((a) => a.source_name)
+                      .join(", ")}`}
+                  >
+                    <Archive size={9} strokeWidth={1.7} />
+                    {detail.archives.length === 1
+                      ? detail.archives[0].source_name
+                      : `${detail.archives[0].source_name} +${detail.archives.length - 1}`}
+                  </span>
+                ) : detail.source_name ? (
                   <span className="reader-source" title={`Source archive: ${detail.source_name}`}>
                     <Archive size={9} strokeWidth={1.7} />
                     {detail.source_name}
@@ -376,7 +423,7 @@ export function ReaderPane({
             </header>
 
             {detail.body_markdown ? (
-              <MarkdownView markdown={detail.body_markdown} />
+              <MarkdownView markdown={detail.body_markdown} highlightTerms={highlightTerms} />
             ) : (
               <p className="no-body-note">
                 No readable message body was found. The exported Markdown and any attachments remain
@@ -403,7 +450,10 @@ export function ReaderPane({
                         }
                       />
                       {openAttachmentId === attachment.id ? (
-                        <AttachmentPreview attachment={attachment} />
+                        <AttachmentPreview
+                          attachment={attachment}
+                          highlightTerms={highlightTerms}
+                        />
                       ) : null}
                     </div>
                   ))}

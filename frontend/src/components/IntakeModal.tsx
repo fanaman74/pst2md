@@ -3,19 +3,31 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ChevronDown,
   ChevronRight,
   FileArchive,
   FolderInput,
+  FolderOpen,
   HardDrive,
   Loader2,
   Lock,
   Plus,
   RefreshCw,
+  Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
-import type { Capabilities, ImportJob, Overview, UploadActivity } from "../types";
-import { ApiError, cancelImport, createLocalImport, retryImport, uploadArchive } from "../lib/api";
+import type { Capabilities, ImportError, ImportJob, Overview, UploadActivity } from "../types";
+import {
+  ApiError,
+  cancelImport,
+  createLocalImport,
+  deleteImport,
+  fetchImport,
+  pickArchiveFile,
+  retryImport,
+  uploadArchive,
+} from "../lib/api";
 import {
   clamp,
   cx,
@@ -29,12 +41,14 @@ import {
 } from "../lib/format";
 interface IntakeModalProps {
   open: boolean;
+  desktop?: boolean;
   focusImportId: number | null;
   imports: ImportJob[];
   capabilities: Capabilities | null;
   limits: Overview["limits"] | null;
   onClose: () => void;
   onImportStarted: (job: ImportJob) => void;
+  onImportDeleted: (importId: number) => void;
   onUploadActivity: (activity: UploadActivity | null) => void;
   onNotify: (tone: "success" | "error" | "info", message: string) => void;
 }
@@ -72,6 +86,37 @@ function JobProgress({ job }: { job: ImportJob }) {
   const percent = clamp(job.percent, 0, 100);
   const active = statusTone(job.status) === "active";
   const indeterminate = active && job.total_messages === 0;
+  const [errorsOpen, setErrorsOpen] = useState(false);
+  const [errorsLoading, setErrorsLoading] = useState(false);
+  const [errorsList, setErrorsList] = useState<ImportError[]>([]);
+  const [errorsFetchError, setErrorsFetchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setErrorsOpen(false);
+    setErrorsList([]);
+    setErrorsFetchError(null);
+  }, [job.id]);
+
+  useEffect(() => {
+    if (!errorsOpen) return;
+    const controller = new AbortController();
+    setErrorsLoading(true);
+    setErrorsFetchError(null);
+    fetchImport(job.id, controller.signal)
+      .then((payload) => {
+        if (!controller.signal.aborted) setErrorsList(payload.errors);
+      })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) {
+          setErrorsFetchError(reason instanceof Error ? reason.message : "Could not load error log.");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setErrorsLoading(false);
+      });
+    return () => controller.abort();
+  }, [errorsOpen, job.id, job.errors_skipped]);
+
   return (
     <div className="import-progress-card">
       <div className="import-progress-top">
@@ -133,7 +178,25 @@ function JobProgress({ job }: { job: ImportJob }) {
         </div>
         <div className="job-metric">
           <div className="job-metric-label">Errors skipped</div>
-          <div className="job-metric-value">{formatNumber(job.errors_skipped)}</div>
+          <div className="job-metric-value">
+            {job.errors_skipped > 0 ? (
+              <button
+                type="button"
+                className="job-errors-trigger"
+                onClick={() => setErrorsOpen((open) => !open)}
+                aria-expanded={errorsOpen}
+                title="Inspect skipped message and attachment errors"
+              >
+                {formatNumber(job.errors_skipped)}
+                <ChevronDown
+                  size={12}
+                  style={{ transform: errorsOpen ? "rotate(180deg)" : undefined }}
+                />
+              </button>
+            ) : (
+              formatNumber(job.errors_skipped)
+            )}
+          </div>
         </div>
         <div className="job-metric">
           <div className="job-metric-label">Time left</div>
@@ -154,18 +217,58 @@ function JobProgress({ job }: { job: ImportJob }) {
           {job.error}
         </div>
       ) : null}
+
+      {errorsOpen ? (
+        <div className="import-errors-panel" aria-label="Import error details">
+          <div className="import-errors-head">
+            <span>Recent errors (up to 100)</span>
+            <button
+              type="button"
+              className="text-button !text-[9px]"
+              onClick={() => setErrorsOpen(false)}
+            >
+              Hide
+            </button>
+          </div>
+          {errorsLoading ? (
+            <div className="flex items-center gap-2 py-2 text-[10px] text-muted">
+              <Loader2 size={12} className="spin" />
+              Loading error log…
+            </div>
+          ) : errorsFetchError ? (
+            <p className="text-[10px] text-rust">{errorsFetchError}</p>
+          ) : errorsList.length === 0 ? (
+            <p className="text-[10px] text-muted">No detailed error entries recorded.</p>
+          ) : (
+            <ul className="import-errors-list">
+              {errorsList.map((entry) => (
+                <li key={entry.id} className="import-error-item">
+                  <div className="import-error-meta">
+                    <span className="import-error-scope">{entry.scope}</span>
+                    {entry.filename ? <span className="truncate">{entry.filename}</span> : null}
+                    {entry.folder ? <span className="truncate text-muted">{entry.folder}</span> : null}
+                  </div>
+                  <p className="import-error-text">{entry.error}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 export function IntakeModal({
   open,
+  desktop = false,
   focusImportId,
   imports,
   capabilities,
   limits,
   onClose,
   onImportStarted,
+  onImportDeleted,
   onUploadActivity,
   onNotify,
 }: IntakeModalProps) {
@@ -181,6 +284,7 @@ export function IntakeModal({
   const [uploading, setUploading] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [viewJobId, setViewJobId] = useState<number | null>(null);
   const [upload, setUpload] = useState<UploadActivity | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -195,6 +299,7 @@ export function IntakeModal({
     if (!open) return;
     previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setViewJobId(focusImportId);
+    setConfirmDeleteId(null);
     setFormError(null);
     window.setTimeout(() => closeRef.current?.focus({ preventScroll: true }), 30);
     return () => {
@@ -259,7 +364,7 @@ export function IntakeModal({
       return;
     }
     if (!backendAvailable) {
-      setFormError("No PST parser is available. Install pypff or libpst first.");
+      setFormError("The embedded PST/OST parser is unavailable.");
       return;
     }
     setSubmitting(true);
@@ -285,7 +390,7 @@ export function IntakeModal({
       return;
     }
     if (!backendAvailable) {
-      setFormError("No PST parser is available. Install pypff or libpst first.");
+      setFormError("The embedded PST/OST parser is unavailable.");
       return;
     }
     setUploading(true);
@@ -355,7 +460,33 @@ export function IntakeModal({
     }
   }
 
+  async function browseLocalArchive() {
+    setFormError(null);
+    try {
+      const picked = await pickArchiveFile();
+      if (picked) setLocalPath(picked);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Could not open the file picker.");
+    }
+  }
+
+  async function handleDelete(job: ImportJob) {
+    setActionBusy(true);
+    try {
+      await deleteImport(job.id);
+      setConfirmDeleteId(null);
+      setViewJobId(null);
+      onImportDeleted(job.id);
+      onNotify("success", `Removed "${job.source_name}" from the library.`);
+    } catch (error) {
+      onNotify("error", error instanceof Error ? error.message : "Could not remove the archive.");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   function openJob(job: ImportJob) {
+    setConfirmDeleteId(null);
     setViewJobId(job.id);
   }
 
@@ -420,8 +551,8 @@ export function IntakeModal({
             <div className="capability-banner" role="alert">
               <AlertTriangle size={15} className="mt-0.5 shrink-0" />
               <span>
-                <strong>No PST parser found.</strong>
-                {capabilities?.reason ?? "Install libpff-python or libpst/readpst, then restart pst2md."}
+                <strong>PST/OST engine unavailable.</strong>{" "}
+                {capabilities?.reason ?? "Restart pst2md and try again."}
               </span>
             </div>
           ) : null}
@@ -451,6 +582,40 @@ export function IntakeModal({
                     {actionBusy ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
                     Retry import
                   </button>
+                ) : null}
+                {statusTone(selectedJob.status) !== "active" ? (
+                  confirmDeleteId === selectedJob.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="danger-button"
+                        onClick={() => void handleDelete(selectedJob)}
+                        disabled={actionBusy}
+                      >
+                        {actionBusy ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+                        Confirm remove
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        disabled={actionBusy}
+                      >
+                        Keep
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setConfirmDeleteId(selectedJob.id)}
+                      disabled={actionBusy}
+                      title="Remove this archive and its exclusive emails from the library (original local PST is never touched)"
+                    >
+                      <Trash2 size={12} />
+                      Remove
+                    </button>
+                  )
                 ) : null}
                 <button type="button" className="secondary-button" onClick={startAnother}>
                   <Plus size={12} />
@@ -574,18 +739,32 @@ export function IntakeModal({
                   <label className="form-label" htmlFor="local-path">
                     Path on this computer
                   </label>
-                  <input
-                    id="local-path"
-                    className="path-input"
-                    value={localPath}
-                    onChange={(event) => setLocalPath(event.target.value)}
-                    placeholder={"D:\\Archives\\outlook.pst"}
-                    spellCheck={false}
-                    autoComplete="off"
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !busy) void submitLocal();
-                    }}
-                  />
+                  <div className="path-input-row">
+                    <input
+                      id="local-path"
+                      className="path-input"
+                      value={localPath}
+                      onChange={(event) => setLocalPath(event.target.value)}
+                      placeholder={"D:\\Archives\\outlook.pst"}
+                      spellCheck={false}
+                      autoComplete="off"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !busy) void submitLocal();
+                      }}
+                    />
+                    {desktop ? (
+                      <button
+                        type="button"
+                        className="secondary-button shrink-0"
+                        onClick={() => void browseLocalArchive()}
+                        disabled={busy}
+                        title="Browse for a .pst or .ost file"
+                      >
+                        <FolderOpen size={13} />
+                        Browse…
+                      </button>
+                    ) : null}
+                  </div>
                   <p className="form-help">
                     The archive is read in place — a 15 GB file is not copied. Use an absolute path
                     (or a path relative to the server's working directory).

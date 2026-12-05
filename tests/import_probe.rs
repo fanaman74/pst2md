@@ -22,6 +22,8 @@ fn imports_real_pst_end_to_end() {
         data_dir: data_dir.clone(),
         db_path: data_dir.join("pst2md.db"),
         db_path_pinned: false,
+        storage_dir: None,
+        storage_dir_pinned: false,
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         chunk_size: 50 * 1024 * 1024,

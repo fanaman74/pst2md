@@ -9,12 +9,17 @@ if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyCo
 Set-Location -LiteralPath $PSScriptRoot
 
 if (-not $SkipFrontend) {
+    $hasPnpm = [bool](Get-Command pnpm -ErrorAction SilentlyContinue)
     $nodeModules = Join-Path $PSScriptRoot "frontend\node_modules"
     if (-not (Test-Path -LiteralPath $nodeModules)) {
         Write-Host "Installing frontend dependencies..." -ForegroundColor Cyan
         Push-Location (Join-Path $PSScriptRoot "frontend")
         try {
-            pnpm install --frozen-lockfile
+            if ($hasPnpm) {
+                pnpm install --frozen-lockfile
+            } else {
+                npm install
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         finally {
@@ -25,10 +30,17 @@ if (-not $SkipFrontend) {
     Write-Host "Building frontend..." -ForegroundColor Cyan
     Push-Location (Join-Path $PSScriptRoot "frontend")
     try {
-        pnpm typecheck
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        pnpm build
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($hasPnpm) {
+            pnpm typecheck
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pnpm build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } else {
+            npm run typecheck
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
     }
     finally {
         Pop-Location

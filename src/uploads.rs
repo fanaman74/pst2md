@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::Settings;
 use crate::db::{self, ImportRow, UploadRow};
-use crate::utils::{now_iso, sanitize_filename};
+use crate::utils::{format_bytes, now_iso, sanitize_filename};
 
 #[derive(Debug, Error)]
 #[error("{message}")]
@@ -64,6 +65,15 @@ impl UploadService {
             .entry(upload_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    async fn release_lock_entry(&self, upload_id: &str, lock: &Arc<AsyncMutex<()>>) {
+        let mut locks = self.locks.lock().await;
+        if let Some(existing) = locks.get(upload_id) {
+            if Arc::ptr_eq(existing, lock) && Arc::strong_count(existing) <= 2 {
+                locks.remove(upload_id);
+            }
+        }
     }
 
     fn validate_id(upload_id: &str) -> Result<(), UploadError> {
@@ -186,8 +196,8 @@ impl UploadService {
             return Err(UploadError::new(
                 413,
                 format!(
-                    "Archive is larger than the {} GiB limit.",
-                    self.settings.max_pst_bytes / (1024_u64.pow(3))
+                    "Archive is larger than the {} limit.",
+                    format_bytes(self.settings.max_pst_bytes)
                 ),
             ));
         }
@@ -268,11 +278,17 @@ impl UploadService {
         let index = index as u64;
         let lock = self.lock_for(upload_id).await;
         let _guard = lock.lock().await;
-        let conn = db::open_db(&self.settings.db_path)
-            .map_err(|error| UploadError::new(500, error.to_string()))?;
-        let row = db::get_upload(&conn, upload_id)
-            .map_err(|error| UploadError::new(500, error.to_string()))?
-            .ok_or_else(|| UploadError::new(404, "Upload session not found."))?;
+        let db_path = self.settings.db_path.clone();
+        let upload_id_owned = upload_id.to_string();
+        let row = tokio::task::spawn_blocking(move || -> Result<UploadRow, UploadError> {
+            let conn = db::open_db(&db_path)
+                .map_err(|error| UploadError::new(500, error.to_string()))?;
+            db::get_upload(&conn, &upload_id_owned)
+                .map_err(|error| UploadError::new(500, error.to_string()))?
+                .ok_or_else(|| UploadError::new(404, "Upload session not found."))
+        })
+        .await
+        .map_err(|error| UploadError::new(500, format!("Could not read upload session: {error}")))??;
         if row.status != "pending" {
             return Err(UploadError::new(409, "This upload is already complete."));
         }
@@ -365,12 +381,20 @@ impl UploadService {
             let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(error);
         }
-        conn.execute(
-            "UPDATE uploads SET updated_at=?1 WHERE id=?2",
-            params![now_iso(), upload_id],
-        )
-        .map_err(|error| UploadError::new(500, error.to_string()))?;
-        let mut payload = self.public(&row, false);
+        let service = self.clone();
+        let upload_id_owned = upload_id.to_string();
+        let mut payload = tokio::task::spawn_blocking(move || -> Result<Value, UploadError> {
+            let conn = db::open_db(&service.settings.db_path)
+                .map_err(|error| UploadError::new(500, error.to_string()))?;
+            conn.execute(
+                "UPDATE uploads SET updated_at=?1 WHERE id=?2",
+                params![now_iso(), upload_id_owned],
+            )
+            .map_err(|error| UploadError::new(500, error.to_string()))?;
+            Ok(service.public(&row, false))
+        })
+        .await
+        .map_err(|error| UploadError::new(500, format!("Could not update upload progress: {error}")))??;
         payload["received_chunk"] = json!(index);
         Ok(payload)
     }
@@ -378,31 +402,49 @@ impl UploadService {
     pub async fn complete(&self, upload_id: &str) -> Result<CompleteUpload, UploadError> {
         Self::validate_id(upload_id)?;
         let lock = self.lock_for(upload_id).await;
-        let _guard = lock.lock().await;
-        let settings = self.settings.clone();
-        let id = upload_id.to_string();
-        tokio::task::spawn_blocking(move || complete_sync(settings, &id))
-            .await
-            .map_err(|error| UploadError::new(500, format!("Upload assembly failed: {error}")))?
+        let result = {
+            let _guard = lock.lock().await;
+            let settings = self.settings.clone();
+            let id = upload_id.to_string();
+            tokio::task::spawn_blocking(move || complete_sync(settings, &id))
+                .await
+                .map_err(|error| UploadError::new(500, format!("Upload assembly failed: {error}")))?
+        };
+        if result.is_ok() {
+            self.release_lock_entry(upload_id, &lock).await;
+        }
+        result
     }
 
     pub async fn abandon(&self, upload_id: &str) -> Result<(), UploadError> {
         Self::validate_id(upload_id)?;
         let lock = self.lock_for(upload_id).await;
-        let _guard = lock.lock().await;
-        let conn = db::open_db(&self.settings.db_path)
-            .map_err(|error| UploadError::new(500, error.to_string()))?;
-        let row = db::get_upload(&conn, upload_id)
-            .map_err(|error| UploadError::new(500, error.to_string()))?
-            .ok_or_else(|| UploadError::new(404, "Upload session not found."))?;
-        if row.status == "completed" {
-            return Err(UploadError::new(409, "Completed uploads cannot be abandoned."));
+        let result = {
+            let _guard = lock.lock().await;
+            let db_path = self.settings.db_path.clone();
+            let directory = self.directory(upload_id);
+            let id = upload_id.to_string();
+            tokio::task::spawn_blocking(move || -> Result<(), UploadError> {
+                let conn = db::open_db(&db_path)
+                    .map_err(|error| UploadError::new(500, error.to_string()))?;
+                let row = db::get_upload(&conn, &id)
+                    .map_err(|error| UploadError::new(500, error.to_string()))?
+                    .ok_or_else(|| UploadError::new(404, "Upload session not found."))?;
+                if row.status == "completed" {
+                    return Err(UploadError::new(409, "Completed uploads cannot be abandoned."));
+                }
+                conn.execute("DELETE FROM uploads WHERE id=?1", params![id])
+                    .map_err(|error| UploadError::new(500, error.to_string()))?;
+                let _ = std::fs::remove_dir_all(directory);
+                Ok(())
+            })
+            .await
+            .map_err(|error| UploadError::new(500, format!("Could not abandon upload: {error}")))?
+        };
+        if result.is_ok() {
+            self.release_lock_entry(upload_id, &lock).await;
         }
-        conn.execute("DELETE FROM uploads WHERE id=?1", params![upload_id])
-            .map_err(|error| UploadError::new(500, error.to_string()))?;
-        let directory = self.directory(upload_id);
-        let _ = std::fs::remove_dir_all(directory);
-        Ok(())
+        result
     }
 }
 
@@ -462,30 +504,25 @@ fn complete_sync(settings: Arc<Settings>, upload_id: &str) -> Result<CompleteUpl
         let mut output = std::fs::File::create(&temp_path)
             .map_err(|error| UploadError::new(500, format!("Could not assemble the upload: {error}")))?;
         let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 256 * 1024];
         let mut written = 0u64;
         for index in 0..total_chunks {
             let chunk_path = chunks_dir.join(format!("{index:08}.chunk"));
             let mut chunk = std::fs::File::open(&chunk_path)
                 .map_err(|error| UploadError::new(500, format!("Could not read chunk {index}: {error}")))?;
-            let mut copied = std::io::copy(&mut chunk, &mut output)
-                .map_err(|error| UploadError::new(500, format!("Could not assemble chunk {index}: {error}")))?;
-            written += copied;
-            // Hash the same bytes by reading the chunk again; chunks are small
-            // enough that this avoids buffering the assembled archive.
-            let mut check = std::fs::File::open(&chunk_path)
-                .map_err(|error| UploadError::new(500, format!("Could not re-read chunk {index}: {error}")))?;
-            let mut buffer = [0u8; 1024 * 1024];
             loop {
-                use std::io::Read;
-                let read = check
+                let read = chunk
                     .read(&mut buffer)
-                    .map_err(|error| UploadError::new(500, format!("Could not hash chunk {index}: {error}")))?;
+                    .map_err(|error| UploadError::new(500, format!("Could not read chunk {index}: {error}")))?;
                 if read == 0 {
                     break;
                 }
+                output
+                    .write_all(&buffer[..read])
+                    .map_err(|error| UploadError::new(500, format!("Could not assemble chunk {index}: {error}")))?;
                 hasher.update(&buffer[..read]);
+                written = written.saturating_add(read as u64);
             }
-            let _ = &mut copied;
         }
         output
             .sync_all()

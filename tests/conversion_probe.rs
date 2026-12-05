@@ -12,6 +12,8 @@ fn settings(temp: &tempfile::TempDir) -> Arc<Settings> {
         data_dir: temp.path().to_path_buf(),
         db_path: temp.path().join("pst2md.db"),
         db_path_pinned: false,
+        storage_dir: None,
+        storage_dir_pinned: false,
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         chunk_size: 50 * 1024 * 1024,
@@ -118,4 +120,95 @@ fn keeps_markdown_links_and_bounds_markdown_tables() {
     assert!(markdown.contains("| A |"));
     assert!(markdown.contains("| 1 | 2 |"));
     assert!(!markdown.contains("|  |  |"));
+}
+
+#[test]
+fn converts_csv_preserving_header_row_and_windows_1252() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("prices.csv");
+    // Windows-1252 bytes: "Item,Price,City\r\nCaf\xe9,\x8012,Z\xfcrich\r\n"
+    let bytes: &[u8] = b"Item,Price,City\r\nCaf\xe9,\x8012,Z\xfcrich\r\n";
+    std::fs::write(&path, bytes).unwrap();
+
+    let result = convert_attachment(&path, "prices.csv", Some("text/csv"), &settings(&temp));
+    assert_eq!(result.status, "converted");
+    assert!(
+        result.markdown.contains("| Item | Price | City |"),
+        "header row was dropped: {}",
+        result.markdown
+    );
+    assert!(
+        result.markdown.contains("Café") && result.markdown.contains("€12") && result.markdown.contains("Zürich"),
+        "windows-1252 decoding failed: {}",
+        result.markdown
+    );
+}
+
+#[test]
+fn converts_pptx_and_rejects_encrypted_ole_pptx() {
+    let temp = tempfile::tempdir().unwrap();
+    let pptx = temp.path().join("deck.pptx");
+    let file = std::fs::File::create(&pptx).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("ppt/slides/slide1.xml", options).unwrap();
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Quarterly Review</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+    zip.write_all(xml.as_bytes()).unwrap();
+    zip.finish().unwrap();
+
+    let result = convert_attachment(
+        &pptx,
+        "deck.pptx",
+        Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        &settings(&temp),
+    );
+    assert_eq!(result.status, "converted");
+    assert!(result.markdown.contains("## Slide 1"));
+    assert!(result.markdown.contains("Quarterly Review"));
+
+    let ole_pptx = temp.path().join("locked.pptx");
+    std::fs::write(&ole_pptx, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]).unwrap();
+    let locked = convert_attachment(&ole_pptx, "locked.pptx", None, &settings(&temp));
+    assert_eq!(locked.status, "failed");
+    assert!(locked.error.unwrap_or_default().contains("password-protected"));
+}
+
+#[test]
+fn converts_eml_and_marks_legacy_doc_unsupported() {
+    let temp = tempfile::tempdir().unwrap();
+    let eml = temp.path().join("forwarded.eml");
+    std::fs::write(
+        &eml,
+        "From: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nSubject: Hello\r\n\r\nPlain body text.\r\n",
+    )
+    .unwrap();
+    let res = convert_attachment(&eml, "forwarded.eml", Some("message/rfc822"), &settings(&temp));
+    assert_eq!(res.status, "converted");
+    assert!(res.markdown.contains("Plain body text."));
+
+    let doc = temp.path().join("old.doc");
+    std::fs::write(&doc, b"legacy binary").unwrap();
+    let res = convert_attachment(&doc, "old.doc", None, &settings(&temp));
+    assert_eq!(res.status, "unsupported");
+}
+
+#[test]
+fn sanitize_filename_handles_long_unicode_extensions_and_reserved_names() {
+    use pst2md::utils::sanitize_filename;
+
+    // Multi-byte UTF-8 extension longer than 16 bytes must not panic.
+    let nasty = format!(
+        "{}.日本語のとても長い拡張子テスト名前です",
+        "あ".repeat(120)
+    );
+    let safe = sanitize_filename(&nasty, "fallback.bin", 64);
+    assert!(safe.chars().count() <= 64);
+    assert!(safe.contains('.'));
+
+    assert_eq!(sanitize_filename("CON.txt", "fallback", 100), "_CON.txt");
+    assert_eq!(sanitize_filename("  ...  ", "fallback.bin", 100), "fallback.bin");
+    assert_eq!(sanitize_filename("dir/sub\\a:b*c?.pdf", "f", 100), "a_b_c_.pdf");
 }
